@@ -1,0 +1,9 @@
+# ScreenShooter
+
+A screenshot tool for Sierra Chart built from three parts that work together. `Screenshooter.cpp` is an ACSIL study (Control Bar buttons) that saves the chart image plus a small text file with the symbol, the interval and the window title. `engine.py` is a Python program that turns the raw image into a Trade Navigator style picture (header with the instrument description, tinted price and time axes, retouched price labels) and names the file. `note_shot_RESIDENT.py` is a small resident Python (tkinter) window where a screenshot number can be typed before the shot. The study and the two Python programs talk to each other through files and a shared-memory path, so all three have to be present. Windows only; Python needs Pillow (engine) and pywin32 (note window).
+
+## Versions
+
+Versions are git tags: `screenshooter-v3`.
+
+- **V3**: First ACSIL study: Control Bar buttons SHOOT and SET FLD, saves the chart image and a three-line text file and starts the Python engine.
