@@ -4,7 +4,8 @@ A screenshot tool for Sierra Chart built from three parts that work together. `S
 
 ## Versions
 
-Versions are git tags: `screenshooter-v3`, `screenshooter-v6`.
+Versions are git tags: `screenshooter-v3`, `screenshooter-v6`, `screenshooter-v10`.
 
 - **V3**: First ACSIL study: Control Bar buttons SHOOT and SET FLD, saves the chart image and a three-line text file and starts the Python engine.
 - **V6**: First Python engine: Trade Navigator style header, tinted price and time axes, symbol and contract date parser.
+- **V10**: Resident Python note window, shared-memory folder bridge, event signal to the engine and screenshot ID selection.

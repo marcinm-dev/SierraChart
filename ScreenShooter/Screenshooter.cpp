@@ -1,89 +1,209 @@
 #include "sierrachart.h"
 #include <windows.h>
-#include <shellapi.h>
+#include <shellapi.h> // Niezbędne dla ShellExecuteA
 #include <fstream>
-#include <commdlg.h>
+#include <shobjidl.h> // Niezbędne dla nowoczesnego IFileOpenDialog
 
+// Linkowanie bibliotek systemowych dla Visual Studio 2022 i Sierra Chart Build 2891
 #pragma comment(lib, "Shell32.lib")
 #pragma comment(lib, "comdlg32.lib")
 #pragma comment(lib, "user32.lib")
+#pragma comment(lib, "Ole32.lib")
 
-SCDLLName("TN_Transmitter_V33_Clean")
+SCDLLName("TN_Transmitter_V52_Final_Standard")
+
+// --- STAŁE KOMUNIKACJI MIĘDZYPROCESOWEJ (IPC) ---
+const char* SHARED_MEM_NAME = "Local\\TN_Transmitter_Shared_Path_2026";
+const char* SHARED_EVENT_NAME = "Local\\TN_Transmitter_File_Ready_2026";
+const char* NOTE_PATH_MEM_NAME = "Local\\TN_Transmitter_Active_Note_Path_2026";
+const char* NOTE_EVENT_NAME = "Local\\TN_Transmitter_Note_Request_2026";
 
 SCSFExport scsf_TN_Transmitter(SCStudyInterfaceRef sc)
 {
+    // Definicja wejść (Inputs)
     SCInputRef PythonExe = sc.Input[0];
-    SCInputRef ScriptPath = sc.Input[1];
-    SCInputRef SaveFolder = sc.Input[2];
+    SCInputRef EngineScript = sc.Input[1];
+    SCInputRef DefaultSaveFolder = sc.Input[2];
+    SCInputRef ResidentScript = sc.Input[3];
+SCInputRef ButtonSetFldID = sc.Input[4]; // Teraz Input 4 to SET FLD
+    SCInputRef ButtonShootID = sc.Input[5];  // Teraz Input 5 to SHOOT
+    SCInputRef ButtonNoteID = sc.Input[6];   // Note pozostaje jako 6
 
     if (sc.SetDefaults)
     {
-        sc.GraphName = "TN Transmitter (V33 Clean Stream)";
+        sc.GraphName = "TN Transmitter V52 (Ultra Złoty Standard)";
+        sc.StudyDescription = "Professional TN-Style Screenshoter with Resident IPC Engine (Edit-Friendly)";
+        sc.StudyVersion = 52;
         sc.AutoLoop = 0;
         sc.UpdateAlways = 1;
 
+        // KONFIGURACJA PÓL WEJŚCIOWYCH (NAZWY I DOMYŚLNE WARTOŚCI)
+        PythonExe.Name = "Path to python.exe";
         PythonExe.SetString("C:\\Users\\Dzik\\AppData\\Local\\Programs\\Python\\Python313\\python.exe");
-        ScriptPath.SetString("C:\\SierraChart\\TN_Engine\\engine.py");
-        SaveFolder.SetString("C:\\SierraChart\\Screenshots\\");
 
-        sc.Input[3].SetCustomInputIndex(3); 
-        sc.Input[4].SetCustomInputIndex(4); 
+        EngineScript.Name = "Path to engine.py";
+        EngineScript.SetString("C:\\SierraChart\\TN_Engine\\engine.py");
+
+        DefaultSaveFolder.Name = "Default Screenshot Path";
+        DefaultSaveFolder.SetString("C:\\SierraChart\\Screenshots\\");
+
+       ResidentScript.Name = "Path to note_shot_RESIDENT.py";
+        ResidentScript.SetString("C:\\SierraChart\\TN_Engine\\note_shot_RESIDENT.py");
+
+  ButtonSetFldID.Name = "Control Bar Button ID (SET FLD)";
+        ButtonSetFldID.SetInt(28); // Domyślnie 28
+
+        ButtonShootID.Name = "Control Bar Button ID (SHOOT)";
+        ButtonShootID.SetInt(29); // Domyślnie 29
+
+        ButtonNoteID.Name = "Control Bar Button ID (NOTE)";
+        ButtonNoteID.SetInt(30); // Domyślnie 30
+
         return;
-    }
+    } 
 
-    sc.SetCustomStudyControlBarButtonText(3, "SHOOT");
-    sc.SetCustomStudyControlBarButtonText(4, "SET FLD");
+
+   // Dynamiczne etykiety przycisków na Control Barze (zawsze aktywne)
+    sc.SetCustomStudyControlBarButtonText(ButtonShootID.GetInt(), "SHOOT");
+    sc.SetCustomStudyControlBarButtonText(ButtonSetFldID.GetInt(), "SET FLD");
+    sc.SetCustomStudyControlBarButtonText(ButtonNoteID.GetInt(), "NOTE");
 
     int Event = sc.MenuEventID;
-    sc.MenuEventID = 0;
+    
+    // --- SYNCHRONIZACJA ŚCIEŻKI (SHARED MEMORY SYNC) ---
+    SCString CurrentPath = DefaultSaveFolder.GetString();
+    HANDLE hMapGlobal = OpenFileMappingA(FILE_MAP_READ, FALSE, SHARED_MEM_NAME);
+    if (hMapGlobal) {
+        char* pBuf = (char*)MapViewOfFile(hMapGlobal, FILE_MAP_READ, 0, 0, MAX_PATH);
+        if (pBuf && strlen(pBuf) > 3) CurrentPath = pBuf;
+        UnmapViewOfFile(pBuf);
+        CloseHandle(hMapGlobal);
+    }
+    
+    SCString DynamicNotePath;
+    DynamicNotePath.Format("%scurrent_note.txt", CurrentPath.GetChars());
 
-    // --- LOGIKA 1: WYBÓR FOLDERU (ZAMROŻONA) ---
-    if (Event == 4)
+    // --- EVENT 28: SET FOLDER (MODERN UI + GLOBAL SYNC) ---
+  if (Event == ButtonSetFldID.GetInt())
     {
-        char szFile[MAX_PATH] = "FOLDER_SELECT.txt";
-        OPENFILENAMEA ofn;
-        ZeroMemory(&ofn, sizeof(ofn));
-        ofn.lStructSize = sizeof(ofn);
-        ofn.hwndOwner = (HWND)sc.ChartWindowHandle;
-        ofn.lpstrFile = szFile;
-        ofn.nMaxFile = sizeof(szFile);
-        ofn.Flags = OFN_PATHMUSTEXIST | OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR;
-        if (GetOpenFileNameA(&ofn)) {
-            char* lastSlash = strrchr(szFile, '\\');
-            if (lastSlash) *(lastSlash + 1) = '\0';
-            SaveFolder.SetString(szFile);
+        HRESULT hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        if (SUCCEEDED(hr)) {
+            IFileOpenDialog *pFileOpen;
+            if (SUCCEEDED(CoCreateInstance(CLSID_FileOpenDialog, NULL, CLSCTX_ALL, IID_IFileOpenDialog, reinterpret_cast<void**>(&pFileOpen)))) {
+                DWORD dwOptions;
+                pFileOpen->GetOptions(&dwOptions);
+                pFileOpen->SetOptions(dwOptions | FOS_PICKFOLDERS);
+                if (SUCCEEDED(pFileOpen->Show((HWND)sc.ChartWindowHandle))) {
+                    IShellItem *pItem;
+                    if (SUCCEEDED(pFileOpen->GetResult(&pItem))) {
+                        PWSTR pszFilePath;
+                        if (SUCCEEDED(pItem->GetDisplayName(SIGDN_FILESYSPATH, &pszFilePath))) {
+                            char path[MAX_PATH];
+                            WideCharToMultiByte(CP_ACP, 0, pszFilePath, -1, path, MAX_PATH, NULL, NULL);
+                            SCString finalPath = path;
+                            if (finalPath.GetChars()[finalPath.GetLength()-1] != '\\') finalPath += "\\";
+                            
+                            // Aktualizacja Globalnej Pamięci RAM dla innych instancji
+                            HANDLE hNewMap = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, MAX_PATH, SHARED_MEM_NAME);
+                            if (hNewMap) {
+                                char* pBuf = (char*)MapViewOfFile(hNewMap, FILE_MAP_ALL_ACCESS, 0, 0, MAX_PATH);
+                                if (pBuf) {
+                                    memcpy(pBuf, finalPath.GetChars(), MAX_PATH);
+                                    UnmapViewOfFile(pBuf);
+                                }
+                                CloseHandle(hNewMap);
+                            }
+                            DefaultSaveFolder.SetString(finalPath.GetChars());
+                            CoTaskMemFree(pszFilePath);
+                        }
+                        pItem->Release();
+                    }
+                }
+                pFileOpen->Release();
+            }
+            CoUninitialize();
         }
+       sc.SetCustomStudyControlBarButtonEnable(ButtonSetFldID.GetInt(), 0);
+        sc.MenuEventID = 0; 
     }
 
-    // --- LOGIKA 2: STRZAŁ ---
-    if (Event == 3)
+    // --- EVENT 30: NOTE (RESIDENT IPC SIGNALING) ---
+    if (Event == ButtonNoteID.GetInt())
     {
+        // Przekazanie precyzyjnej ścieżki do Rezydenta przez RAM
+        HANDLE hMapNote = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, MAX_PATH, NOTE_PATH_MEM_NAME);
+        if (hMapNote) {
+            char* pBuf = (char*)MapViewOfFile(hMapNote, FILE_MAP_ALL_ACCESS, 0, 0, MAX_PATH);
+            if (pBuf) {
+                memcpy(pBuf, DynamicNotePath.GetChars(), MAX_PATH);
+                UnmapViewOfFile(pBuf);
+            }
+            CloseHandle(hMapNote);
+        }
+
+        // Sygnał wybudzenia dla Pythona
+        HANDLE hNoteEvent = OpenEventA(EVENT_MODIFY_STATE, FALSE, NOTE_EVENT_NAME);
+        if (hNoteEvent) {
+            SetEvent(hNoteEvent);
+            CloseHandle(hNoteEvent);
+        }
+        else {
+            // Fail-safe: Uruchomienie skryptu rezydentnego
+            SCString Args;
+            Args.Format("\"%s\" \"%s\"", ResidentScript.GetString(), DynamicNotePath.GetChars());
+            ShellExecuteA(NULL, "open", PythonExe.GetString(), Args.GetChars(), NULL, SW_HIDE);
+        }
+        sc.SetCustomStudyControlBarButtonEnable(ButtonNoteID.GetInt(), 0);
+        sc.MenuEventID = 0;
+    }
+
+    // --- EVENT 29: SHOOT (ENGINE + FILE READY SIGNAL) ---
+ if (Event == ButtonShootID.GetInt())
+    {
+        // Sygnał zakończenia zapisu dla engine.py
+        HANDLE hSignalEvent = CreateEventA(NULL, TRUE, FALSE, SHARED_EVENT_NAME);
+        if (hSignalEvent != NULL) ResetEvent(hSignalEvent);
+
         SCDateTime Now = sc.CurrentSystemDateTime;
+        
+        // Unikalna nazwa pliku z milisekundami dla Rapid Fire Mode
         SCString FileName;
-        FileName.Format("RAW_%s_%02d%02d%02d", sc.Symbol.GetChars(), Now.GetHour(), Now.GetMinute(), Now.GetSecond());
+        FileName.Format("RAW_%s_%02d%02d%02d_%03d", 
+            sc.Symbol.GetChars(), Now.GetHour(), Now.GetMinute(), Now.GetSecond(), Now.GetMillisecond());
         
         SCString FullPngPath;
-        FullPngPath.Format("%s%s.png", SaveFolder.GetString(), FileName.GetChars());
+        FullPngPath.Format("%s%s.png", CurrentPath.GetChars(), FileName.GetChars());
         SCString FullTxtPath;
-        FullTxtPath.Format("%s%s.txt", SaveFolder.GetString(), FileName.GetChars());
+        FullTxtPath.Format("%s%s.txt", CurrentPath.GetChars(), FileName.GetChars());
 
+        // Zapis zrzutu ekranu (100% Quality)
         sc.SaveChartImageToFileExtended(sc.ChartNumber, FullPngPath, 0, 0, 100);
 
-        // Pobieramy pelny tekst belki tytulowej
+        // Pobranie danych oknie (Windows API)
         char windowTitle[512];
         GetWindowTextA((HWND)sc.ChartWindowHandle, windowTitle, 512);
 
-        // ZAPIS TYLKO NIEZBĘDNYCH 3 LINII
+        // Zapis metadanych (Sidecar TXT)
         std::ofstream sidecar(FullTxtPath.GetChars());
         if (sidecar.is_open()) {
-            sidecar << sc.Symbol.GetChars() << "\n";                       // LINIA 1: Symbol
-            sidecar << sc.GetChartName(sc.ChartNumber).GetChars() << "\n"; // LINIA 2: Chart Name (Interval)
-            sidecar << windowTitle << "\n";                                // LINIA 3: Window Title (Full)
-            sidecar.close();
+            sidecar << sc.Symbol.GetChars() << "\n";                       
+            sidecar << sc.GetChartName(sc.ChartNumber).GetChars() << "\n"; 
+            sidecar << windowTitle << "\n";                                
+            sidecar.close(); 
         }
 
+        // Wysłanie sygnału "Plik gotowy na dysku"
+        if (hSignalEvent != NULL) {
+            SetEvent(hSignalEvent);
+            CloseHandle(hSignalEvent);
+        }
+
+        // Wywołanie silnika graficznego
         SCString Params;
-        Params.Format("\"%s\" \"%s\"", ScriptPath.GetString(), FullPngPath.GetChars());
+        Params.Format("\"%s\" \"%s\"", EngineScript.GetString(), FullPngPath.GetChars());
         ShellExecuteA(NULL, "open", PythonExe.GetString(), Params.GetChars(), NULL, SW_HIDE);
+
+ sc.SetCustomStudyControlBarButtonEnable(ButtonShootID.GetInt(), 0);
+        sc.MenuEventID = 0;
     }
 }
