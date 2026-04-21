@@ -39,6 +39,33 @@ int FindSierraMenuCommandID(HWND hRoot, const char* menuName, const char* itemNa
     return -1;
 }
 
+// --- V83: SMART WINDOW DETECTOR (HWND HUNT) ---
+void CloseToolValuesIfOpen(HWND hSierraRoot) {
+    DWORD sierraPID;
+    GetWindowThreadProcessId(hSierraRoot, &sierraPID);
+
+    // Pobieramy pierwsze okno w systemie (Z-Order)
+    HWND hWndChild = GetTopWindow(NULL);
+    
+    while (hWndChild != NULL) {
+        DWORD childPID;
+        GetWindowThreadProcessId(hWndChild, &childPID);
+
+        // Szukamy tylko okien należących do TEJ instancji Sierry
+        if (childPID == sierraPID && IsWindowVisible(hWndChild)) {
+            char title[256];
+            GetWindowTextA(hWndChild, title, sizeof(title));
+            
+            // "Chirurgiczne" sprawdzenie tytułu okna
+            if (strstr(title, "Values For Tools")) {
+                // Gilotyna (WM_CLOSE) - operacja destrukcyjna, nie toggle!
+                ::PostMessageA(hWndChild, WM_CLOSE, 0, 0);
+            }
+        }
+        // Przejdź do następnego okna na liście Windows
+        hWndChild = GetWindow(hWndChild, GW_HWNDNEXT);
+    }
+}
 
 SCSFExport scsf_TN_Transmitter(SCStudyInterfaceRef sc)
 {
@@ -185,25 +212,29 @@ sc.SetCustomStudyControlBarButtonText(ButtonNoteID.GetInt(), "NOTE");
     }
 
 
-// --- EVENT 29: SHOOT (V81 PRO - Single Natural Toggle) ---
+// --- EVENT 29: SHOOT (V83 Gold - HWND Hunt & Crosshair Toggle) ---
 if (Event == ButtonShootID.GetInt())
 {
     int MenuIndex = sc.CurrentlySelectedDrawingTool; 
     HWND hRoot = ::GetAncestor((HWND)sc.ChartWindowHandle, GA_ROOT);
     
-    // 1. SYGNAŁ DLA PYTHONA (Zadeklarowany poprawnie na początku bloku)
     HANDLE hSignalEvent = CreateEventA(NULL, TRUE, FALSE, SHARED_EVENT_NAME);
     if (hSignalEvent != NULL) ResetEvent(hSignalEvent);
 
-    // 2. NATURAL TOGGLE (Tylko jeśli celownik jest aktywny)
-    // Wysyłamy sygnał "kliknięcia" celownika, co wygasza linie F2 przed zrzutem.
-    if (MenuIndex == 2 && hRoot != NULL) 
+    if (hRoot != NULL) 
     {
-        int crossID = FindSierraMenuCommandID(hRoot, "Tools", "Crosshair");
-        if (crossID > 0) ::PostMessageA(hRoot, WM_COMMAND, crossID, 0); 
+        // A. Natural Toggle Celownika (Zostaje - działa wyśmienicie)
+        if (MenuIndex == 2) 
+        {
+            int crossID = FindSierraMenuCommandID(hRoot, "Tools", "Crosshair");
+            if (crossID > 0) ::PostMessageA(hRoot, WM_COMMAND, crossID, 0); 
+        }
+
+        // B. V83 HWND Hunt (Zastępuje zawodne GetMenuState)
+        CloseToolValuesIfOpen(hRoot);
     }
 
-    // 3. GENEROWANIE ŚCIEŻEK (Zmienna 'Now' zadeklarowana tylko RAZ)
+    // --- Reszta logiki (Generowanie ścieżek, zapis PNG/TXT, ShellExecute) pozostaje BEZ ZMIAN ---
     SCDateTime Now = sc.CurrentSystemDateTime;
     SCString FileName;
     FileName.Format("RAW_%s_%02d%02d%02d_%03d", 
@@ -214,7 +245,6 @@ if (Event == ButtonShootID.GetInt())
     SCString FullTxtPath;
     FullTxtPath.Format("%s%s.txt", CurrentPath.GetChars(), FileName.GetChars());
 
-    // 4. ZAPIS PNG I SIDE_CAR TXT
     sc.SaveChartImageToFileExtended(sc.ChartNumber, FullPngPath, 0, 0, 100);
 
     char windowTitle[512];
@@ -228,7 +258,6 @@ if (Event == ButtonShootID.GetInt())
         sidecar.close(); 
     }
 
-    // 5. FINALIZACJA SYGNAŁU I URUCHOMIENIE SILNIKA
     if (hSignalEvent != NULL) {
         SetEvent(hSignalEvent);
         CloseHandle(hSignalEvent);
