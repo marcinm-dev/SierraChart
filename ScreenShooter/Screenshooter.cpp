@@ -18,6 +18,28 @@ const char* SHARED_EVENT_NAME = "Local\\TN_Transmitter_File_Ready_2026";
 const char* NOTE_PATH_MEM_NAME = "Local\\TN_Transmitter_Active_Note_Path_2026";
 const char* NOTE_EVENT_NAME = "Local\\TN_Transmitter_Note_Request_2026";
 
+// --- DYNAMICZNE WYSZUKIWANIE ID MENU (Z DiNapoliABC.cpp) ---
+int FindSierraMenuCommandID(HWND hRoot, const char* menuName, const char* itemName) {
+    HMENU hMenu = GetMenu(hRoot);
+    if (!hMenu) return -1;
+    int menuCount = GetMenuItemCount(hMenu);
+    for (int i = 0; i < menuCount; i++) {
+        char buf[128];
+        GetMenuStringA(hMenu, i, buf, 128, MF_BYPOSITION);
+        if (strstr(buf, menuName)) {
+            HMENU hSub = GetSubMenu(hMenu, i);
+            if (!hSub) continue;
+            int subCount = GetMenuItemCount(hSub);
+            for (int j = 0; j < subCount; j++) {
+                GetMenuStringA(hSub, j, buf, 128, MF_BYPOSITION);
+                if (strstr(buf, itemName)) return GetMenuItemID(hSub, j);
+            }
+        }
+    }
+    return -1;
+}
+
+
 SCSFExport scsf_TN_Transmitter(SCStudyInterfaceRef sc)
 {
     // Definicja wejść (Inputs)
@@ -66,9 +88,14 @@ SCInputRef ButtonSetFldID = sc.Input[4]; // Teraz Input 4 to SET FLD
    // Dynamiczne etykiety przycisków na Control Barze (zawsze aktywne)
     sc.SetCustomStudyControlBarButtonText(ButtonShootID.GetInt(), "SHOOT");
     sc.SetCustomStudyControlBarButtonText(ButtonSetFldID.GetInt(), "SET FLD");
-    sc.SetCustomStudyControlBarButtonText(ButtonNoteID.GetInt(), "NOTE");
+   
 
+sc.SetCustomStudyControlBarButtonText(ButtonNoteID.GetInt(), "NOTE");
+
+    // PRZYWRÓCENIE DEKLARACJI (V81.1 Fix)
     int Event = sc.MenuEventID;
+    
+ 
     
     // --- SYNCHRONIZACJA ŚCIEŻKI (SHARED MEMORY SYNC) ---
     SCString CurrentPath = DefaultSaveFolder.GetString();
@@ -157,53 +184,61 @@ SCInputRef ButtonSetFldID = sc.Input[4]; // Teraz Input 4 to SET FLD
         sc.MenuEventID = 0;
     }
 
-    // --- EVENT 29: SHOOT (ENGINE + FILE READY SIGNAL) ---
- if (Event == ButtonShootID.GetInt())
+
+// --- EVENT 29: SHOOT (V81 PRO - Single Natural Toggle) ---
+if (Event == ButtonShootID.GetInt())
+{
+    int MenuIndex = sc.CurrentlySelectedDrawingTool; 
+    HWND hRoot = ::GetAncestor((HWND)sc.ChartWindowHandle, GA_ROOT);
+    
+    // 1. SYGNAŁ DLA PYTHONA (Zadeklarowany poprawnie na początku bloku)
+    HANDLE hSignalEvent = CreateEventA(NULL, TRUE, FALSE, SHARED_EVENT_NAME);
+    if (hSignalEvent != NULL) ResetEvent(hSignalEvent);
+
+    // 2. NATURAL TOGGLE (Tylko jeśli celownik jest aktywny)
+    // Wysyłamy sygnał "kliknięcia" celownika, co wygasza linie F2 przed zrzutem.
+    if (MenuIndex == 2 && hRoot != NULL) 
     {
-        // Sygnał zakończenia zapisu dla engine.py
-        HANDLE hSignalEvent = CreateEventA(NULL, TRUE, FALSE, SHARED_EVENT_NAME);
-        if (hSignalEvent != NULL) ResetEvent(hSignalEvent);
-
-        SCDateTime Now = sc.CurrentSystemDateTime;
-        
-        // Unikalna nazwa pliku z milisekundami dla Rapid Fire Mode
-        SCString FileName;
-        FileName.Format("RAW_%s_%02d%02d%02d_%03d", 
-            sc.Symbol.GetChars(), Now.GetHour(), Now.GetMinute(), Now.GetSecond(), Now.GetMillisecond());
-        
-        SCString FullPngPath;
-        FullPngPath.Format("%s%s.png", CurrentPath.GetChars(), FileName.GetChars());
-        SCString FullTxtPath;
-        FullTxtPath.Format("%s%s.txt", CurrentPath.GetChars(), FileName.GetChars());
-
-        // Zapis zrzutu ekranu (100% Quality)
-        sc.SaveChartImageToFileExtended(sc.ChartNumber, FullPngPath, 0, 0, 100);
-
-        // Pobranie danych oknie (Windows API)
-        char windowTitle[512];
-        GetWindowTextA((HWND)sc.ChartWindowHandle, windowTitle, 512);
-
-        // Zapis metadanych (Sidecar TXT)
-        std::ofstream sidecar(FullTxtPath.GetChars());
-        if (sidecar.is_open()) {
-            sidecar << sc.Symbol.GetChars() << "\n";                       
-            sidecar << sc.GetChartName(sc.ChartNumber).GetChars() << "\n"; 
-            sidecar << windowTitle << "\n";                                
-            sidecar.close(); 
-        }
-
-        // Wysłanie sygnału "Plik gotowy na dysku"
-        if (hSignalEvent != NULL) {
-            SetEvent(hSignalEvent);
-            CloseHandle(hSignalEvent);
-        }
-
-        // Wywołanie silnika graficznego
-        SCString Params;
-        Params.Format("\"%s\" \"%s\"", EngineScript.GetString(), FullPngPath.GetChars());
-        ShellExecuteA(NULL, "open", PythonExe.GetString(), Params.GetChars(), NULL, SW_HIDE);
-
- sc.SetCustomStudyControlBarButtonEnable(ButtonShootID.GetInt(), 0);
-        sc.MenuEventID = 0;
+        int crossID = FindSierraMenuCommandID(hRoot, "Tools", "Crosshair");
+        if (crossID > 0) ::PostMessageA(hRoot, WM_COMMAND, crossID, 0); 
     }
+
+    // 3. GENEROWANIE ŚCIEŻEK (Zmienna 'Now' zadeklarowana tylko RAZ)
+    SCDateTime Now = sc.CurrentSystemDateTime;
+    SCString FileName;
+    FileName.Format("RAW_%s_%02d%02d%02d_%03d", 
+        sc.Symbol.GetChars(), Now.GetHour(), Now.GetMinute(), Now.GetSecond(), Now.GetMillisecond());
+    
+    SCString FullPngPath;
+    FullPngPath.Format("%s%s.png", CurrentPath.GetChars(), FileName.GetChars());
+    SCString FullTxtPath;
+    FullTxtPath.Format("%s%s.txt", CurrentPath.GetChars(), FileName.GetChars());
+
+    // 4. ZAPIS PNG I SIDE_CAR TXT
+    sc.SaveChartImageToFileExtended(sc.ChartNumber, FullPngPath, 0, 0, 100);
+
+    char windowTitle[512];
+    GetWindowTextA((HWND)sc.ChartWindowHandle, windowTitle, 512);
+
+    std::ofstream sidecar(FullTxtPath.GetChars());
+    if (sidecar.is_open()) {
+        sidecar << sc.Symbol.GetChars() << "\n";                       
+        sidecar << sc.GetChartName(sc.ChartNumber).GetChars() << "\n"; 
+        sidecar << windowTitle << "\n";                                
+        sidecar.close(); 
+    }
+
+    // 5. FINALIZACJA SYGNAŁU I URUCHOMIENIE SILNIKA
+    if (hSignalEvent != NULL) {
+        SetEvent(hSignalEvent);
+        CloseHandle(hSignalEvent);
+    }
+
+    SCString Params;
+    Params.Format("\"%s\" \"%s\"", EngineScript.GetString(), FullPngPath.GetChars());
+    ShellExecuteA(NULL, "open", PythonExe.GetString(), Params.GetChars(), NULL, SW_HIDE);
+
+    sc.SetCustomStudyControlBarButtonEnable(ButtonShootID.GetInt(), 0);
+    sc.MenuEventID = 0;
+}
 }
