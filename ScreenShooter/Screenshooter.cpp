@@ -10,7 +10,7 @@
 #pragma comment(lib, "user32.lib")
 #pragma comment(lib, "Ole32.lib")
 
-SCDLLName("TN_Transmitter_V52_Final_Standard")
+SCDLLName("Screenshooter")
 
 // --- STAŁE KOMUNIKACJI MIĘDZYPROCESOWEJ (IPC) ---
 const char* SHARED_MEM_NAME = "Local\\TN_Transmitter_Shared_Path_2026";
@@ -57,14 +57,14 @@ BOOL CALLBACK EnumSierraWindowsProc(HWND hWnd, LPARAM lParam) {
 }
 
 void CloseToolValuesIfOpen(HWND hSierraRoot) {
-    // Zamiast skanować cały system (GetTopWindow(NULL)), 
-    // pobieramy ID wątku głównego okna Sierry.
-    DWORD threadID = GetWindowThreadProcessId(hSierraRoot, NULL);
+    static DWORD CachedThreadID = 0; // Cache dla ID wątku
+    if (CachedThreadID == 0) {
+        CachedThreadID = GetWindowThreadProcessId(hSierraRoot, NULL);
+    }
     
-    if (threadID != 0) {
-        // EnumThreadWindows to "Złoty Standard" wydajności - przeszukuje 
-        // TYLKO okna stworzone przez ten konkretny wątek.
-        EnumThreadWindows(threadID, EnumSierraWindowsProc, 0);
+    if (CachedThreadID != 0) {
+        // Używamy zbuforowanego ID wątku, oszczędzając wywołanie systemowe
+        EnumThreadWindows(CachedThreadID, EnumSierraWindowsProc, 0);
     }
 }
 
@@ -84,7 +84,7 @@ SCInputRef ButtonSetFldID = sc.Input[4]; // Teraz Input 4 to SET FLD
   
   if (sc.SetDefaults)
     {
-        sc.GraphName = "TN Transmitter V52 (Ultra Złoty Standard)";
+        sc.GraphName = "Screenshooter";
         sc.StudyDescription = "Professional TN-Style Screenshoter with Resident IPC Engine (Edit-Friendly)";
         sc.StudyVersion = 52;
         sc.AutoLoop = 0;
@@ -131,9 +131,10 @@ sc.SetCustomStudyControlBarButtonText(ButtonNoteID.GetInt(), "NOTE");
     // PRZYWRÓCENIE DEKLARACJI (V81.1 Fix)
     int Event = sc.MenuEventID;
     
-	// --- PERSISTENT RAM SYNC (V57 - FIX) ---
-    SCString CurrentPath = DefaultSaveFolder.GetString();
-    
+	// --- PERSISTENT RAM SYNC (V85 - Idle Optimized) ---
+    static SCString CurrentPath; // Statyczna, by pamiętać ścieżkę między tikami
+    if (CurrentPath.GetLength() == 0) CurrentPath = DefaultSaveFolder.GetString();
+	
     // Używamy zmiennych statycznych, aby uchwyt (Handle) NIE ginął między tickami
     static HANDLE hGlobalMapPersistent = NULL;
     int& LastSync = sc.GetPersistentInt(99);
@@ -143,26 +144,35 @@ sc.SetCustomStudyControlBarButtonText(ButtonNoteID.GetInt(), "NOTE");
         hGlobalMapPersistent = OpenFileMappingA(FILE_MAP_READ, FALSE, SHARED_MEM_NAME);
     }
 
-    // Synchronizacja (Throttling 1000ms)
+   
+   // Synchronizacja (Throttling 1000ms) - Zoptymalizowana struktura logiczna
     if (Event != 0 || (GetTickCount() - LastSync) > 1000) {
         LastSync = GetTickCount();
         
-        // Jeśli uchwyt nie istnieje, spróbuj go otworzyć ponownie
-        if (hGlobalMapPersistent == NULL) hGlobalMapPersistent = OpenFileMappingA(FILE_MAP_READ, FALSE, SHARED_MEM_NAME);
+        if (hGlobalMapPersistent == NULL) {
+            hGlobalMapPersistent = OpenFileMappingA(FILE_MAP_READ, FALSE, SHARED_MEM_NAME);
+        }
 
-        if (hGlobalMapPersistent != NULL) {
+        if (hGlobalMapPersistent != NULL) { // Wykonaj MapView tylko jeśli uchwyt jest pewny
             char* pBuf = (char*)MapViewOfFile(hGlobalMapPersistent, FILE_MAP_READ, 0, 0, MAX_PATH);
-            if (pBuf && strlen(pBuf) > 3) {
-                SCString GlobalPath = pBuf;
-                if (GlobalPath != CurrentPath) {
-                    CurrentPath = GlobalPath;
-                    DefaultSaveFolder.SetString(CurrentPath.GetChars());
-                }
+            if (pBuf) {
+                if (strlen(pBuf) > 3) {
+                    SCString GlobalPath = pBuf;
+                    if (GlobalPath != CurrentPath) {
+                        CurrentPath = GlobalPath;
+                        DefaultSaveFolder.SetString(CurrentPath.GetChars());
+                    }
+                    else {
+                        // Jeśli RAM się nie zmienił, upewnij się, że CurrentPath 
+                        // jest zsynchronizowany z tym, co widnieje w Input (na wypadek ręcznej zmiany)
+                        CurrentPath = DefaultSaveFolder.GetString();
+                    }
+					                }
+                UnmapViewOfFile(pBuf);
             }
-            UnmapViewOfFile(pBuf);
-            // UWAGA: Nie zamykamy hGlobalMapPersistent tutaj! Zostaje otwarty, by trzymać RAM przy życiu.
         }
     }
+   
 
     SCString DynamicNotePath;
     DynamicNotePath.Format("%scurrent_note.txt", CurrentPath.GetChars());
@@ -244,12 +254,16 @@ sc.SetCustomStudyControlBarButtonText(ButtonNoteID.GetInt(), "NOTE");
     }
 
 
-// --- EVENT 29: SHOOT (V83 Gold - HWND Hunt & Crosshair Toggle) ---
+// --- EVENT 29: SHOOT (V84 Gold - HWND Hunt & Crosshair Toggle) ---
 if (Event == ButtonShootID.GetInt())
 {
     int MenuIndex = sc.CurrentlySelectedDrawingTool; 
-    HWND hRoot = ::GetAncestor((HWND)sc.ChartWindowHandle, GA_ROOT);
-    
+    static HWND hCachedRoot = NULL; // Cache dla głównego uchwytu okna
+    if (hCachedRoot == NULL) {
+        hCachedRoot = ::GetAncestor((HWND)sc.ChartWindowHandle, GA_ROOT);
+    }
+    HWND hRoot = hCachedRoot;
+
     HANDLE hSignalEvent = CreateEventA(NULL, TRUE, FALSE, SHARED_EVENT_NAME);
     if (hSignalEvent != NULL) ResetEvent(hSignalEvent);
 
