@@ -39,33 +39,35 @@ int FindSierraMenuCommandID(HWND hRoot, const char* menuName, const char* itemNa
     return -1;
 }
 
-// --- V83: SMART WINDOW DETECTOR (HWND HUNT) ---
-void CloseToolValuesIfOpen(HWND hSierraRoot) {
-    DWORD sierraPID;
-    GetWindowThreadProcessId(hSierraRoot, &sierraPID);
 
-    // Pobieramy pierwsze okno w systemie (Z-Order)
-    HWND hWndChild = GetTopWindow(NULL);
-    
-    while (hWndChild != NULL) {
-        DWORD childPID;
-        GetWindowThreadProcessId(hWndChild, &childPID);
+// --- V84: OPTIMIZED HWND HUNT (THREAD-SPECIFIC SCAN) ---
 
-        // Szukamy tylko okien należących do TEJ instancji Sierry
-        if (childPID == sierraPID && IsWindowVisible(hWndChild)) {
-            char title[256];
-            GetWindowTextA(hWndChild, title, sizeof(title));
-            
-            // "Chirurgiczne" sprawdzenie tytułu okna
+// Funkcja pomocnicza (Callback) - skanuje tylko okna należące do wątku Sierry
+BOOL CALLBACK EnumSierraWindowsProc(HWND hWnd, LPARAM lParam) {
+    if (IsWindowVisible(hWnd)) {
+        char title[256];
+        if (GetWindowTextA(hWnd, title, sizeof(title)) > 0) {
             if (strstr(title, "Values For Tools")) {
-                // Gilotyna (WM_CLOSE) - operacja destrukcyjna, nie toggle!
-                ::PostMessageA(hWndChild, WM_CLOSE, 0, 0);
+                ::PostMessageA(hWnd, WM_CLOSE, 0, 0);
+                return FALSE; // Znaleziono i zamknięto, można przerwać skanowanie
             }
         }
-        // Przejdź do następnego okna na liście Windows
-        hWndChild = GetWindow(hWndChild, GW_HWNDNEXT);
+    }
+    return TRUE;
+}
+
+void CloseToolValuesIfOpen(HWND hSierraRoot) {
+    // Zamiast skanować cały system (GetTopWindow(NULL)), 
+    // pobieramy ID wątku głównego okna Sierry.
+    DWORD threadID = GetWindowThreadProcessId(hSierraRoot, NULL);
+    
+    if (threadID != 0) {
+        // EnumThreadWindows to "Złoty Standard" wydajności - przeszukuje 
+        // TYLKO okna stworzone przez ten konkretny wątek.
+        EnumThreadWindows(threadID, EnumSierraWindowsProc, 0);
     }
 }
+
 
 SCSFExport scsf_TN_Transmitter(SCStudyInterfaceRef sc)
 {
@@ -78,13 +80,18 @@ SCInputRef ButtonSetFldID = sc.Input[4]; // Teraz Input 4 to SET FLD
     SCInputRef ButtonShootID = sc.Input[5];  // Teraz Input 5 to SHOOT
     SCInputRef ButtonNoteID = sc.Input[6];   // Note pozostaje jako 6
 
-    if (sc.SetDefaults)
+  
+  
+  if (sc.SetDefaults)
     {
         sc.GraphName = "TN Transmitter V52 (Ultra Złoty Standard)";
         sc.StudyDescription = "Professional TN-Style Screenshoter with Resident IPC Engine (Edit-Friendly)";
         sc.StudyVersion = 52;
         sc.AutoLoop = 0;
         sc.UpdateAlways = 1;
+        
+        // --- KLUCZOWY STATUS STEALTH ---
+        sc.HideStudy = 1; // Wymusza ukrycie wskaźnika w interfejsie (V52 Standard)
 
         // KONFIGURACJA PÓL WEJŚCIOWYCH (NAZWY I DOMYŚLNE WARTOŚCI)
         PythonExe.Name = "Path to python.exe";
@@ -96,20 +103,22 @@ SCInputRef ButtonSetFldID = sc.Input[4]; // Teraz Input 4 to SET FLD
         DefaultSaveFolder.Name = "Default Screenshot Path";
         DefaultSaveFolder.SetString("C:\\SierraChart\\Screenshots\\");
 
-       ResidentScript.Name = "Path to note_shot_RESIDENT.py";
+        ResidentScript.Name = "Path to note_shot_RESIDENT.py";
         ResidentScript.SetString("C:\\SierraChart\\TN_Engine\\note_shot_RESIDENT.py");
 
-  ButtonSetFldID.Name = "Control Bar Button ID (SET FLD)";
-        ButtonSetFldID.SetInt(28); // Domyślnie 28
+        ButtonSetFldID.Name = "Control Bar Button ID (SET FLD)";
+        ButtonSetFldID.SetInt(28); 
 
         ButtonShootID.Name = "Control Bar Button ID (SHOOT)";
-        ButtonShootID.SetInt(29); // Domyślnie 29
+        ButtonShootID.SetInt(29); 
 
         ButtonNoteID.Name = "Control Bar Button ID (NOTE)";
-        ButtonNoteID.SetInt(30); // Domyślnie 30
+        ButtonNoteID.SetInt(30); 
 
         return;
-    } 
+    }
+  
+  
 
 
    // Dynamiczne etykiety przycisków na Control Barze (zawsze aktywne)
@@ -122,21 +131,42 @@ sc.SetCustomStudyControlBarButtonText(ButtonNoteID.GetInt(), "NOTE");
     // PRZYWRÓCENIE DEKLARACJI (V81.1 Fix)
     int Event = sc.MenuEventID;
     
- 
-    
-    // --- SYNCHRONIZACJA ŚCIEŻKI (SHARED MEMORY SYNC) ---
+	// --- PERSISTENT RAM SYNC (V57 - FIX) ---
     SCString CurrentPath = DefaultSaveFolder.GetString();
-    HANDLE hMapGlobal = OpenFileMappingA(FILE_MAP_READ, FALSE, SHARED_MEM_NAME);
-    if (hMapGlobal) {
-        char* pBuf = (char*)MapViewOfFile(hMapGlobal, FILE_MAP_READ, 0, 0, MAX_PATH);
-        if (pBuf && strlen(pBuf) > 3) CurrentPath = pBuf;
-        UnmapViewOfFile(pBuf);
-        CloseHandle(hMapGlobal);
-    }
     
+    // Używamy zmiennych statycznych, aby uchwyt (Handle) NIE ginął między tickami
+    static HANDLE hGlobalMapPersistent = NULL;
+    int& LastSync = sc.GetPersistentInt(99);
+
+    // Inicjalizacja uchwytu (raz na sesję wykresu)
+    if (hGlobalMapPersistent == NULL) {
+        hGlobalMapPersistent = OpenFileMappingA(FILE_MAP_READ, FALSE, SHARED_MEM_NAME);
+    }
+
+    // Synchronizacja (Throttling 1000ms)
+    if (Event != 0 || (GetTickCount() - LastSync) > 1000) {
+        LastSync = GetTickCount();
+        
+        // Jeśli uchwyt nie istnieje, spróbuj go otworzyć ponownie
+        if (hGlobalMapPersistent == NULL) hGlobalMapPersistent = OpenFileMappingA(FILE_MAP_READ, FALSE, SHARED_MEM_NAME);
+
+        if (hGlobalMapPersistent != NULL) {
+            char* pBuf = (char*)MapViewOfFile(hGlobalMapPersistent, FILE_MAP_READ, 0, 0, MAX_PATH);
+            if (pBuf && strlen(pBuf) > 3) {
+                SCString GlobalPath = pBuf;
+                if (GlobalPath != CurrentPath) {
+                    CurrentPath = GlobalPath;
+                    DefaultSaveFolder.SetString(CurrentPath.GetChars());
+                }
+            }
+            UnmapViewOfFile(pBuf);
+            // UWAGA: Nie zamykamy hGlobalMapPersistent tutaj! Zostaje otwarty, by trzymać RAM przy życiu.
+        }
+    }
+
     SCString DynamicNotePath;
     DynamicNotePath.Format("%scurrent_note.txt", CurrentPath.GetChars());
-
+	
     // --- EVENT 28: SET FOLDER (MODERN UI + GLOBAL SYNC) ---
   if (Event == ButtonSetFldID.GetInt())
     {
@@ -157,7 +187,7 @@ sc.SetCustomStudyControlBarButtonText(ButtonNoteID.GetInt(), "NOTE");
                             SCString finalPath = path;
                             if (finalPath.GetChars()[finalPath.GetLength()-1] != '\\') finalPath += "\\";
                             
-                            // Aktualizacja Globalnej Pamięci RAM dla innych instancji
+                            // Aktualizacja Globalnej Pamięci RAM
                             HANDLE hNewMap = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, MAX_PATH, SHARED_MEM_NAME);
                             if (hNewMap) {
                                 char* pBuf = (char*)MapViewOfFile(hNewMap, FILE_MAP_ALL_ACCESS, 0, 0, MAX_PATH);
@@ -165,9 +195,11 @@ sc.SetCustomStudyControlBarButtonText(ButtonNoteID.GetInt(), "NOTE");
                                     memcpy(pBuf, finalPath.GetChars(), MAX_PATH);
                                     UnmapViewOfFile(pBuf);
                                 }
-                                CloseHandle(hNewMap);
+                                // NIE zamykamy hNewMap natychmiast - pozwalamy mu żyć w systemie
+                                // System Windows sam go posprząta, gdy zamkniesz Sierrę.
                             }
                             DefaultSaveFolder.SetString(finalPath.GetChars());
+							
                             CoTaskMemFree(pszFilePath);
                         }
                         pItem->Release();
@@ -223,13 +255,20 @@ if (Event == ButtonShootID.GetInt())
 
     if (hRoot != NULL) 
     {
-        // A. Natural Toggle Celownika (Zostaje - działa wyśmienicie)
+       // A. Natural Toggle Celownika (Zoptymalizowany Cache V54)
         if (MenuIndex == 2) 
         {
-            int crossID = FindSierraMenuCommandID(hRoot, "Tools", "Crosshair");
-            if (crossID > 0) ::PostMessageA(hRoot, WM_COMMAND, crossID, 0); 
-        }
+            // Statyczna zmienna przechowuje ID między wywołaniami funkcji
+            static int CachedCrossID = -1; 
 
+            // Szukamy ID w menu tylko przy pierwszym strzale w danej sesji
+            if (CachedCrossID == -1) 
+            {
+                CachedCrossID = FindSierraMenuCommandID(hRoot, "Tools", "Crosshair");
+            }
+            
+            if (CachedCrossID > 0) ::PostMessageA(hRoot, WM_COMMAND, CachedCrossID, 0); 
+        }
         // B. V83 HWND Hunt (Zastępuje zawodne GetMenuState)
         CloseToolValuesIfOpen(hRoot);
     }
