@@ -132,9 +132,9 @@ class TNRenderer:
         if self.logo:
             canvas.paste(self.logo, (LOGO_OFFSET_X, (HEADER_H - LOGO_TARGET_H) // 2), self.logo)
 
-        # 3. Typografia z obsługą notatki (Etap 4)
-        note_prefix = f"[{data['note']}] " if data['note'] else ""
-        header_text = f"{note_prefix}{data['display_symbol']}: {data['final_desc']} ({data['interval']} bars)"
+# 3. Typografia - Czysty Nagłówek (TN-Style)
+        # Notatka (data['note']) jest teraz używana wyłącznie do nazwy pliku
+        header_text = f"{data['display_symbol']}: {data['final_desc']} ({data['interval']} bars)"
 
         draw.text((w // 2, TEXT_Y_MAIN), header_text, fill=COLOR_BLACK, font=self.font_main, anchor="mt")
 
@@ -273,13 +273,21 @@ class TNEngine:
         canvas = self.renderer.apply_axes_tint(canvas, frame_x, actual_time_y, canvas_w, canvas_h, HEADER_H)
         self.renderer.draw_ui_elements(canvas, data, frame_x, actual_time_y)
 
-        # Zapis i sprzątanie
-        final_fn = f"FINAL_{symbol_raw}_{time.strftime('%H%M%S')}.png"
+        # Zapis i sprzątanie - Logika Screenshot ID (Note-as-Filename)
+        if data['note']:
+            # Jeśli notatka zawiera numer (np. "4"), plik nazywa się "4.png"
+            final_fn = f"{data['note']}.png"
+        else:
+            # Fallback: standardowe nazewnictwo jeśli brak notatki (np. szybki strzał Alt+S)
+            final_fn = f"FINAL_{symbol_raw}_{time.strftime('%H%M%S')}.png"
+
         canvas.save(os.path.join(os.path.dirname(raw_path), final_fn))
         raw_img.close()
+
         try:
             os.remove(raw_path)
             os.remove(txt_path)
+            # Notatka current_note.txt została już usunięta wcześniej po odczycie (linia 163)
         except:
             pass
 
