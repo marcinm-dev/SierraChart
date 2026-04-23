@@ -14,9 +14,8 @@ SCDLLName("Screenshooter")
 
 // --- STAŁE KOMUNIKACJI MIĘDZYPROCESOWEJ (IPC) ---
 const char* SHARED_MEM_NAME = "Local\\TN_Transmitter_Shared_Path_2026";
-const char* SHARED_EVENT_NAME = "Local\\TN_Transmitter_File_Ready_2026";
 const char* NOTE_PATH_MEM_NAME = "Local\\TN_Transmitter_Active_Note_Path_2026";
-const char* NOTE_EVENT_NAME = "Local\\TN_Transmitter_Note_Request_2026";
+// Eventy (SHARED_EVENT_NAME i NOTE_EVENT_NAME) zostały usunięte zgodnie z modelem KISS.
 
 // --- DYNAMICZNE WYSZUKIWANIE ID MENU (Z DiNapoliABC.cpp) ---
 int FindSierraMenuCommandID(HWND hRoot, const char* menuName, const char* itemName) {
@@ -71,14 +70,14 @@ void CloseToolValuesIfOpen(HWND hSierraRoot) {
 
 SCSFExport scsf_TN_Transmitter(SCStudyInterfaceRef sc)
 {
-    // Definicja wejść (Inputs)
+// Definicja wejść (Inputs) - zachowane dla kompatybilności z menu SetDefaults
     SCInputRef PythonExe = sc.Input[0];
     SCInputRef EngineScript = sc.Input[1];
     SCInputRef DefaultSaveFolder = sc.Input[2];
     SCInputRef ResidentScript = sc.Input[3];
-SCInputRef ButtonSetFldID = sc.Input[4]; // Teraz Input 4 to SET FLD
-    SCInputRef ButtonShootID = sc.Input[5];  // Teraz Input 5 to SHOOT
-    SCInputRef ButtonNoteID = sc.Input[6];   // Note pozostaje jako 6
+    SCInputRef ButtonSetFldID = sc.Input[4];
+    SCInputRef ButtonShootID = sc.Input[5];
+    SCInputRef ButtonNoteID = sc.Input[6];
 
   
   
@@ -131,51 +130,37 @@ sc.SetCustomStudyControlBarButtonText(ButtonNoteID.GetInt(), "NOTE");
     // PRZYWRÓCENIE DEKLARACJI (V81.1 Fix)
     int Event = sc.MenuEventID;
     
-	// --- PERSISTENT RAM SYNC (V85 - Idle Optimized) ---
-    static SCString CurrentPath; // Statyczna, by pamiętać ścieżkę między tikami
-    if (CurrentPath.GetLength() == 0) CurrentPath = DefaultSaveFolder.GetString();
-	
-    // Używamy zmiennych statycznych, aby uchwyt (Handle) NIE ginął między tickami
+
+// --- PERSISTENT RAM SYNC (V86 - Multi-Chart Safe) ---
+    // Pobieramy prywatną kopię ścieżki dla tego konkretnego wykresu
+    SCString& LastSeenPath = sc.GetPersistentSCString(1);
+    if (LastSeenPath.GetLength() == 0) LastSeenPath = DefaultSaveFolder.GetString();
+
     static HANDLE hGlobalMapPersistent = NULL;
     int& LastSync = sc.GetPersistentInt(99);
 
-    // Inicjalizacja uchwytu (raz na sesję wykresu)
-    if (hGlobalMapPersistent == NULL) {
-        hGlobalMapPersistent = OpenFileMappingA(FILE_MAP_READ, FALSE, SHARED_MEM_NAME);
-    }
-
-   
-   // Synchronizacja (Throttling 1000ms) - Zoptymalizowana struktura logiczna
     if (Event != 0 || (GetTickCount() - LastSync) > 1000) {
         LastSync = GetTickCount();
-        
-        if (hGlobalMapPersistent == NULL) {
-            hGlobalMapPersistent = OpenFileMappingA(FILE_MAP_READ, FALSE, SHARED_MEM_NAME);
-        }
+        if (hGlobalMapPersistent == NULL) hGlobalMapPersistent = OpenFileMappingA(FILE_MAP_READ, FALSE, SHARED_MEM_NAME);
 
-        if (hGlobalMapPersistent != NULL) { // Wykonaj MapView tylko jeśli uchwyt jest pewny
+        if (hGlobalMapPersistent != NULL) {
             char* pBuf = (char*)MapViewOfFile(hGlobalMapPersistent, FILE_MAP_READ, 0, 0, MAX_PATH);
             if (pBuf) {
-                if (strlen(pBuf) > 3) {
-                    SCString GlobalPath = pBuf;
-                    if (GlobalPath != CurrentPath) {
-                        CurrentPath = GlobalPath;
-                        DefaultSaveFolder.SetString(CurrentPath.GetChars());
-                    }
-                    else {
-                        // Jeśli RAM się nie zmienił, upewnij się, że CurrentPath 
-                        // jest zsynchronizowany z tym, co widnieje w Input (na wypadek ręcznej zmiany)
-                        CurrentPath = DefaultSaveFolder.GetString();
-                    }
-					                }
+                SCString GlobalPathFromRAM = pBuf;
+                // Porównujemy prywatną pamięć wykresu z tym co jest w RAM
+                if (GlobalPathFromRAM.GetLength() > 3 && GlobalPathFromRAM != LastSeenPath) {
+                    LastSeenPath = GlobalPathFromRAM;
+                    DefaultSaveFolder.SetString(LastSeenPath.GetChars());
+                }
                 UnmapViewOfFile(pBuf);
             }
         }
     }
    
 
-    SCString DynamicNotePath;
-    DynamicNotePath.Format("%scurrent_note.txt", CurrentPath.GetChars());
+SCString DynamicNotePath;
+    // [POPRAWKA]: GetString() zwraca const char*, więc nie używamy już .GetChars()
+    DynamicNotePath.Format("%scurrent_note.txt", DefaultSaveFolder.GetString());
 	
     // --- EVENT 28: SET FOLDER (MODERN UI + GLOBAL SYNC) ---
   if (Event == ButtonSetFldID.GetInt())
@@ -197,16 +182,23 @@ sc.SetCustomStudyControlBarButtonText(ButtonNoteID.GetInt(), "NOTE");
                             SCString finalPath = path;
                             if (finalPath.GetChars()[finalPath.GetLength()-1] != '\\') finalPath += "\\";
                             
-                            // Aktualizacja Globalnej Pamięci RAM
-                            HANDLE hNewMap = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, MAX_PATH, SHARED_MEM_NAME);
-                            if (hNewMap) {
-                                char* pBuf = (char*)MapViewOfFile(hNewMap, FILE_MAP_ALL_ACCESS, 0, 0, MAX_PATH);
+  
+  // Aktualizacja Globalnej Pamięci RAM (Zatrzask V88 - Gold Standard)
+                            // Najpierw bezpiecznie zamykamy stary uchwyt, jeśli istniał
+                            if (hGlobalMapPersistent != NULL) {
+                                CloseHandle(hGlobalMapPersistent);
+                                hGlobalMapPersistent = NULL;
+                            }
+
+                            // Tworzymy nową mapę i przypisujemy do statycznego uchwytu hGlobalMapPersistent
+                            hGlobalMapPersistent = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, MAX_PATH, SHARED_MEM_NAME);
+                            if (hGlobalMapPersistent) {
+                                char* pBuf = (char*)MapViewOfFile(hGlobalMapPersistent, FILE_MAP_ALL_ACCESS, 0, 0, MAX_PATH);
                                 if (pBuf) {
-                                    memcpy(pBuf, finalPath.GetChars(), MAX_PATH);
+                                    memset(pBuf, 0, MAX_PATH); // CZYŚCIMY BUFOR - eliminuje "duchy" starych ścieżek
+                                    memcpy(pBuf, finalPath.GetChars(), finalPath.GetLength()); 
                                     UnmapViewOfFile(pBuf);
                                 }
-                                // NIE zamykamy hNewMap natychmiast - pozwalamy mu żyć w systemie
-                                // System Windows sam go posprząta, gdy zamkniesz Sierrę.
                             }
                             DefaultSaveFolder.SetString(finalPath.GetChars());
 							
@@ -237,18 +229,9 @@ sc.SetCustomStudyControlBarButtonText(ButtonNoteID.GetInt(), "NOTE");
             CloseHandle(hMapNote);
         }
 
-        // Sygnał wybudzenia dla Pythona
-        HANDLE hNoteEvent = OpenEventA(EVENT_MODIFY_STATE, FALSE, NOTE_EVENT_NAME);
-        if (hNoteEvent) {
-            SetEvent(hNoteEvent);
-            CloseHandle(hNoteEvent);
-        }
-        else {
-            // Fail-safe: Uruchomienie skryptu rezydentnego
-            SCString Args;
-            Args.Format("\"%s\" \"%s\"", ResidentScript.GetString(), DynamicNotePath.GetChars());
-            ShellExecuteA(NULL, "open", PythonExe.GetString(), Args.GetChars(), NULL, SW_HIDE);
-        }
+// W modelu KISS nie wysyłamy sygnału Note_Request. 
+        // Skrypt rezydentny zauważy pojawienie się pliku current_note.txt w folderze.
+
         sc.SetCustomStudyControlBarButtonEnable(ButtonNoteID.GetInt(), 0);
         sc.MenuEventID = 0;
     }
@@ -264,8 +247,6 @@ if (Event == ButtonShootID.GetInt())
     }
     HWND hRoot = hCachedRoot;
 
-    HANDLE hSignalEvent = CreateEventA(NULL, TRUE, FALSE, SHARED_EVENT_NAME);
-    if (hSignalEvent != NULL) ResetEvent(hSignalEvent);
 
     if (hRoot != NULL) 
     {
@@ -293,10 +274,15 @@ if (Event == ButtonShootID.GetInt())
     FileName.Format("RAW_%s_%02d%02d%02d_%03d", 
         sc.Symbol.GetChars(), Now.GetHour(), Now.GetMinute(), Now.GetSecond(), Now.GetMillisecond());
     
+// Pobieramy ścieżkę bezpośrednio z Inputu, aby mieć 100% pewności co do folderu
+    SCString ActivePath = DefaultSaveFolder.GetString();
+    
+    // PRZYWRÓCENIE DEKLARACJI:
     SCString FullPngPath;
-    FullPngPath.Format("%s%s.png", CurrentPath.GetChars(), FileName.GetChars());
     SCString FullTxtPath;
-    FullTxtPath.Format("%s%s.txt", CurrentPath.GetChars(), FileName.GetChars());
+
+    FullPngPath.Format("%s%s.png", ActivePath.GetChars(), FileName.GetChars());
+    FullTxtPath.Format("%s%s.txt", ActivePath.GetChars(), FileName.GetChars());
 
     sc.SaveChartImageToFileExtended(sc.ChartNumber, FullPngPath, 0, 0, 100);
 
@@ -311,14 +297,8 @@ if (Event == ButtonShootID.GetInt())
         sidecar.close(); 
     }
 
-    if (hSignalEvent != NULL) {
-        SetEvent(hSignalEvent);
-        CloseHandle(hSignalEvent);
-    }
-
-    SCString Params;
-    Params.Format("\"%s\" \"%s\"", EngineScript.GetString(), FullPngPath.GetChars());
-    ShellExecuteA(NULL, "open", PythonExe.GetString(), Params.GetChars(), NULL, SW_HIDE);
+// [KISS]: Rezygnacja z hSignalEvent oraz ShellExecuteA. 
+    // Python jako Resident Polling sam wykryje plik .txt na dysku.
 
     sc.SetCustomStudyControlBarButtonEnable(ButtonShootID.GetInt(), 0);
     sc.MenuEventID = 0;

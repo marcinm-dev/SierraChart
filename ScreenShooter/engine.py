@@ -5,16 +5,11 @@ import re
 import ctypes  #
 from PIL import Image, ImageDraw, ImageFont, ImageChops
 
-# --- KONFIGURACJA IPC (Most Sygnałowy) ---
-# Nazwy muszą być identyczne z tymi w Screenshooter.cpp
-FILE_READY_EVENT = "Local\\TN_Transmitter_File_Ready_2026"
-RAW_PATH_MEM     = "Local\\TN_Transmitter_Last_Raw_Path_2026"
 
-# Stałe Windows API dla ctypes
-SYNCHRONIZE    = 0x00100000
-INFINITE       = 0xFFFFFFFF
-WAIT_OBJECT_0  = 0x00000000
+# --- KONFIGURACJA IPC (Model KISS - Polling) ---
 FILE_MAP_READ  = 0x0004
+# Stałe sygnałowe (FILE_READY_EVENT) zostały usunięte.
+# System opiera się na pollingu folderu i synchronizacji ścieżki przez RAM.
 
 # ==============================================================================
 # ZŁOTY STANDARD - KONFIGURACJA ZAMROŻONA (V52+)
@@ -142,6 +137,7 @@ class TNRenderer:
         draw.text((w // 2, TEXT_Y_SUB), sub_text, fill=COLOR_BLACK, font=self.font_small, anchor="mb")
 
 
+
 # --- ZASOBY REZYDENTNE (Ładowane raz) ---
 SC_LOGO = None
 try:
@@ -168,16 +164,18 @@ class TNEngine:
         self.renderer = TNRenderer(SC_LOGO, (FONT_MAIN, FONT_SMALL))
 
     def _wait_for_files(self, raw_path, txt_path, timeout=1.5):
-        """ETAP 3: Zatrzask - Czeka, aż pliki będą istnieć i zostaną odblokowane przez C++."""
+        """ETAP 3: Zatrzask V14 - Dodano 100ms 'oddechu' dla stabilności zapisu PNG."""
         start_time = time.time()
         while time.time() - start_time < timeout:
             if os.path.exists(raw_path) and os.path.exists(txt_path):
                 try:
-                    # Próba otwarcia w trybie binarnym - jeśli przejdzie, plik jest wolny
+                    # Test otwarcia binarnego (Gwarancja braku blokady przez C++)
                     with open(raw_path, 'rb'), open(txt_path, 'rb'):
+                        # Kluczowa zmiana: krótka pauza na 'ostygnięcie' pliku na dysku
+                        time.sleep(0.1)
                         return True
                 except OSError:
-                    # Plik istnieje, ale jest zablokowany (np. PermissionError)
+                    # Plik jest wciąż trzymany przez Sierrę (zapis trwa)
                     pass
             time.sleep(0.05)
         return False
@@ -193,36 +191,46 @@ class TNEngine:
             print(f"Timeout: Pliki zablokowane: {os.path.basename(raw_path)}")
             return
 
-        # Odczyt danych metadanych
+        # 1. Odczyt Metadanych TXT (Głośny Kelner - V13)
         try:
-            with open(txt_path, 'r', encoding='utf-8') as f:
+            with open(txt_path, 'r', encoding='cp1250') as f:
                 lines = [line.strip() for line in f.readlines()]
-        except:
+        except Exception as e:
+            print(f"!!! KRYTYCZNY BŁĄD ODCZYTU METADANYCH TXT: {e}")
             return
 
-        if len(lines) < 3:
+        if not lines or len(lines) < 3:
+            print(f"!!! BŁĄD: Plik Sidecar TXT jest niekompletny: {txt_path}")
             return
 
-        # Odczyt notatki (Etap 4)
+        # 2. Odczyt Notatki (Atomic Cleanup & Loud Error)
         note_content = ""
         if os.path.exists(note_path):
             try:
                 with open(note_path, 'r', encoding='utf-8') as f:
                     note_content = f.read().strip()
-                os.remove(note_path)  # Ulotność danych - kasujemy po odczycie
-            except:
-                pass
+                try:
+                    os.remove(note_path)
+                except Exception as e:
+                    print(f"Ostrzeżenie: Nie udało się usunąć current_note.txt: {e}")
+            except Exception as e:
+                print(f"!!! BŁĄD SYSTEMU NOTATEK: {e}")
+                note_content = ""
 
         symbol_raw, chart_header, full_window_title = lines[0], lines[1], lines[2]
 
-        # --- PRZYWRÓCONA LOGIKA PARSERA V52 ---
+        # --- PARSER LOGIC V16 (Greedy Matching & Indent Integrity) ---
         active_marker = ""
-        for marker in CONTINUOUS_MARKERS:
+        # Naprawa Greedy Matching: Szukamy najdłuższych kodów (CONTINUOUS_CODES)
+        for code in CONTINUOUS_CODES:
+            marker = f"[{code}]"
             if marker in symbol_raw or marker in full_window_title:
                 active_marker = marker
                 break
-        is_continuous = active_marker != ""
+
+        is_continuous = (active_marker != "")
         symbol_base = symbol_raw.split("-")[0]
+
         if is_continuous:
             ticker_root = re.sub(r'[A-Z]\d{2}$', '', symbol_base)
             tn_suffix = CONTINUOUS_MAP.get(active_marker, active_marker)
@@ -238,11 +246,25 @@ class TNEngine:
             date_match = re.search(date_pattern, raw_desc)
             formatted_date = f"{date_match.group(1)} 20{date_match.group(2)}" if date_match else ""
             clean_desc = re.sub(date_pattern, '', raw_desc).strip()
+
             for exch in US_EXCHANGES:
                 clean_desc = re.sub(rf'\s*-\s*{exch}', f' @ {exch}', clean_desc, flags=re.IGNORECASE)
+
             if core_ticker:
                 clean_desc = re.sub(rf'\b{core_ticker}\b', '', clean_desc, flags=re.IGNORECASE).strip()
+
+            # --- AGRESYWNY FILTR DAT DLA [C] (V16 - Poprawne Wcięcia) ---
+            if is_continuous:
+                months_to_scrub = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec',
+                                   'January', 'February', 'March', 'April', 'June', 'July', 'August', 'September',
+                                   'October', 'November', 'December']
+                for month in months_to_scrub:
+                    clean_desc = re.sub(rf'\b{month}\b', '', clean_desc, flags=re.IGNORECASE)
+                clean_desc = re.sub(r'\b20\d{2}\b', '', clean_desc)
+                clean_desc = re.sub(r"'\d{2}\b", '', clean_desc)
+
             clean_desc = re.sub(r'\s+', ' ', clean_desc).strip('- ').strip()
+
             if not is_continuous and formatted_date:
                 exch_pat = rf' @ ({"|".join(US_EXCHANGES)})'
                 exch_match = re.search(exch_pat, clean_desc, flags=re.IGNORECASE)
@@ -273,15 +295,26 @@ class TNEngine:
         canvas = self.renderer.apply_axes_tint(canvas, frame_x, actual_time_y, canvas_w, canvas_h, HEADER_H)
         self.renderer.draw_ui_elements(canvas, data, frame_x, actual_time_y)
 
-        # Zapis i sprzątanie - Logika Screenshot ID (Note-as-Filename)
+        # Zapis i sprzątanie - Logika Screenshot ID (V15 - Miliseconds & Atomic Flush)
         if data['note']:
-            # Jeśli notatka zawiera numer (np. "4"), plik nazywa się "4.png"
+            # Jeśli jest notatka, nazwa to np. 1.png (zgodnie z Promptem 16)
             final_fn = f"{data['note']}.png"
         else:
-            # Fallback: standardowe nazewnictwo jeśli brak notatki (np. szybki strzał Alt+S)
-            final_fn = f"FINAL_{symbol_raw}_{time.strftime('%H%M%S')}.png"
+            # Przywrócenie precyzji milisekundowej dla Fallback (Standard Rapid-Fire V1)
+            ms_stamp = time.strftime('%H%M%S') + f"_{int(time.time() * 1000) % 1000:03d}"
+            final_fn = f"FINAL_{symbol_raw}_{ms_stamp}.png"
 
-        canvas.save(os.path.join(os.path.dirname(raw_path), final_fn))
+        final_out_path = os.path.join(os.path.dirname(raw_path), final_fn)
+        canvas.save(final_out_path)
+
+        # --- ATOMIC FLUSH (Gwarancja zapisu na dysk - V15) ---
+        try:
+            with open(final_out_path, 'ab') as f:
+                os.fsync(f.fileno())
+        except Exception as e:
+            print(f"Ostrzeżenie: Atomic Flush nie powiódł się dla {final_fn}: {e}")
+        # -----------------------------------------------------
+
         raw_img.close()
 
         try:
@@ -291,41 +324,60 @@ class TNEngine:
         except:
             pass
 
+
 if __name__ == "__main__":
     engine = TNEngine()
     k32 = ctypes.windll.kernel32
-    print(f"TN Engine Resident: Active [Etap 2 - Signaling Mode]")
 
-    # Tryb kompatybilności (dla starego wywołania przez ShellExecute)
-    if len(sys.argv) > 1:
-        engine.process_shot(sys.argv[1].strip('"'))
-        sys.exit(0)
+    # --- DEFINICJA TYPÓW ARGUMENTÓW (Naprawa OverflowError - Złoty Standard V88) ---
+    k32.OpenFileMappingA.restype = ctypes.c_void_p
+    k32.OpenFileMappingA.argtypes = [ctypes.c_uint, ctypes.c_bool, ctypes.c_char_p]
 
-    # Otwarcie bramy sygnałowej (Event)
-    hEvent = k32.OpenEventA(SYNCHRONIZE, False, FILE_READY_EVENT.encode())
+    k32.MapViewOfFile.restype = ctypes.c_void_p
+    k32.MapViewOfFile.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_uint, ctypes.c_uint, ctypes.c_size_t]
 
-    if not hEvent:
-        print(f"Błąd: Nie znaleziono Eventu {FILE_READY_EVENT}. Tworzę nowy...")
-        hEvent = k32.CreateEventA(None, False, False, FILE_READY_EVENT.encode())
+    k32.UnmapViewOfFile.argtypes = [ctypes.c_void_p]
+    k32.CloseHandle.argtypes = [ctypes.c_void_p]
+    # ------------------------------------------------------------------------------
+
+    SHARED_MEM_NAME = "Local\\TN_Transmitter_Shared_Path_2026"
+
+    print(f"TN Engine Resident: Active [Model KISS - Dynamic Polling]")
+    current_watch_folder = "C:\\SierraChart\\Screenshots\\"
 
     while True:
-        # SERCE ETAPU 2: Czekanie na sygnał (zużycie CPU: 0%)
-        # Timeout 2000ms pozwala pętli "oddychać" i sprawdzać stan systemu
-        result = k32.WaitForSingleObject(hEvent, 2000)
+        # 1. SYNCHRONIZACJA ŚCIEŻKI Z RAM (Głośny Kelner)
+        try:
+            hMap = k32.OpenFileMappingA(0x0004, False, SHARED_MEM_NAME.encode())
+            if hMap:
+                pBuf = k32.MapViewOfFile(hMap, 0x0004, 0, 0, 260)
+                if pBuf:
+                    raw_bytes = ctypes.string_at(pBuf, 260)
+                    new_path = raw_bytes.split(b'\x00')[0].decode('cp1250').strip()
 
-        if result == WAIT_OBJECT_0:
-            # Sygnał odebrany! C++ wysłał SetEvent()
-            # Na tym etapie pobieramy ścieżkę z Shared Memory (przygotowanie pod Etap 4)
-            try:
-                hMap = k32.OpenFileMappingA(FILE_MAP_READ, False, RAW_PATH_MEM.encode())
-                if hMap:
-                    pBuf = k32.MapViewOfFile(hMap, FILE_MAP_READ, 0, 0, 260)
-                    if pBuf:
-                        raw_path = ctypes.string_at(pBuf).decode('ascii').strip('\x00')
-                        if os.path.exists(raw_path):
-                            print(f"Sygnał: Przetwarzam {os.path.basename(raw_path)}")
-                            engine.process_shot(raw_path)
-                        k32.UnmapViewOfFile(pBuf)
-                    k32.CloseHandle(hMap)
-            except Exception as e:
-                print(f"Błąd IPC: {e}")
+                    if new_path and os.path.exists(new_path) and new_path != current_watch_folder:
+                        current_watch_folder = new_path
+                        print(f"--> [BRIDGE] Relokacja: Nowa ścieżka: {current_watch_folder}")
+                    k32.UnmapViewOfFile(pBuf)
+                k32.CloseHandle(hMap)
+        except Exception as e:
+            # Nie printujemy w każdym cyklu, by nie spamować, ale informujemy o problemie z dostępem do RAM
+            print(f"!!! ALARM RAM BRIDGE: Brak synchronizacji ze ścieżką Sierry: {e}")
+            time.sleep(1)  # Krótka pauza przy błędzie RAM, by nie zapętlić logów
+
+        # 2. POLLING FOLDERU (Z aktywnym raportowaniem błędów)
+        try:
+            if os.path.exists(current_watch_folder):
+                files = [f for f in os.listdir(current_watch_folder) if f.startswith("RAW_") and f.endswith(".txt")]
+                for txt_file in files:
+                    raw_png_path = os.path.join(current_watch_folder, txt_file.replace(".txt", ".png"))
+                    print(f"Wykryto zlecenie: {txt_file}")
+                    try:
+                        engine.process_shot(raw_png_path)
+                        print(f"Zakończono sukcesem: {txt_file}")
+                    except Exception as e:
+                        print(f"BŁĄD OBRÓBKI {txt_file}: {e}")
+        except Exception as e:
+            print(f"Błąd skanowania folderu: {e}")
+
+        time.sleep(0.2)
