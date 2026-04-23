@@ -136,7 +136,9 @@ sc.SetCustomStudyControlBarButtonText(ButtonNoteID.GetInt(), "NOTE");
     SCString& LastSeenPath = sc.GetPersistentSCString(1);
     if (LastSeenPath.GetLength() == 0) LastSeenPath = DefaultSaveFolder.GetString();
 
-    static HANDLE hGlobalMapPersistent = NULL;
+// --- PERSISTENT HANDLES (Złoty Standard V86) ---
+    static HANDLE hGlobalMapPersistent = NULL; // Uchwyt dla Shared Path
+    static HANDLE hNoteMapPersistent = NULL;   // Uchwyt dla Note Request (Etap 1)
     int& LastSync = sc.GetPersistentInt(99);
 
     if (Event != 0 || (GetTickCount() - LastSync) > 1000) {
@@ -215,22 +217,26 @@ SCString DynamicNotePath;
         sc.MenuEventID = 0; 
     }
 
-    // --- EVENT 30: NOTE (RESIDENT IPC SIGNALING) ---
+// --- EVENT 30: NOTE (RESIDENT RAM TRIGGER - Etap 1) ---
     if (Event == ButtonNoteID.GetInt())
     {
-        // Przekazanie precyzyjnej ścieżki do Rezydenta przez RAM
-        HANDLE hMapNote = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, MAX_PATH, NOTE_PATH_MEM_NAME);
-        if (hMapNote) {
-            char* pBuf = (char*)MapViewOfFile(hMapNote, FILE_MAP_ALL_ACCESS, 0, 0, MAX_PATH);
-            if (pBuf) {
-                memcpy(pBuf, DynamicNotePath.GetChars(), MAX_PATH);
-                UnmapViewOfFile(pBuf);
-            }
-            CloseHandle(hMapNote);
+        // 1. Inicjalizacja trwałego uchwytu (jeśli nie istnieje)
+        if (hNoteMapPersistent == NULL) {
+            hNoteMapPersistent = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, MAX_PATH, NOTE_PATH_MEM_NAME);
         }
 
-// W modelu KISS nie wysyłamy sygnału Note_Request. 
-        // Skrypt rezydentny zauważy pojawienie się pliku current_note.txt w folderze.
+if (hNoteMapPersistent) {
+            char* pBuf = (char*)MapViewOfFile(hNoteMapPersistent, FILE_MAP_ALL_ACCESS, 0, 0, MAX_PATH);
+            if (pBuf) {
+                // ETAP 3: Atomic Memory Clean - Gwarancja czystej ścieżki CP1250
+                memset(pBuf, 0, MAX_PATH); 
+                // Zapisujemy dokładnie tyle bajtów, ile ma ścieżka (bezpieczeństwo 64-bit)
+                memcpy(pBuf, DynamicNotePath.GetChars(), DynamicNotePath.GetLength());
+                
+                UnmapViewOfFile(pBuf);
+            }
+        }
+
 
         sc.SetCustomStudyControlBarButtonEnable(ButtonNoteID.GetInt(), 0);
         sc.MenuEventID = 0;
