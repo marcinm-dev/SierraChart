@@ -3,7 +3,23 @@ import ctypes
 import time
 import os
 import threading
+import sys
+import msvcrt
+import re
 import win32event  # Wymaga pip install pywin32
+
+# --- SINGLETON CHECK (Etap 1: Fortyfikacja) ---
+# Tworzymy plik blokady w folderze TEMP użytkownika, aby uniknąć problemów z uprawnieniami.
+lock_file_path = os.path.join(os.environ.get('TEMP', ''), "dzik_note_shot_resident.lock")
+lock_file = open(lock_file_path, "w")
+
+try:
+    # LK_NBLCK próbuje zablokować plik natychmiast. Jeśli się nie uda (IOError),
+    # oznacza to, że inna instancja już go trzyma.
+    msvcrt.locking(lock_file.fileno(), msvcrt.LK_NBLCK, 1)
+except IOError:
+    # Druga instancja wykryta – kończymy proces cicho i błyskawicznie.
+    sys.exit(0)
 
 # --- KONFIGURACJA UI (Zgodna z V11) ---
 BG_COLOR, ACCENT_COLOR, TEXT_COLOR = "#F0F0F0", "#808A9B", "#444444"
@@ -24,67 +40,104 @@ def trigger_shoot():
 
 
 def save_and_hide(event=None):
-    """Etap 3 FIX: Użycie przechwyconej ścieżki ze zmiennej globalnej"""
+    """Etap 3: Red Alert UI & Atomic Error Handling"""
     global active_note_path
     try:
-        txt = entry.get().strip()[:15]
+        # Pobieramy surowy tekst
+        txt_raw = entry.get().strip()[:15]
+        # ETAP 5: Sanitizacja - zostawiamy tylko litery, cyfry i podkreślniki
+        txt = re.sub(r'[^a-zA-Z0-9_]', '', txt_raw)
+
         if txt and active_note_path:
             with open(active_note_path, "w", encoding="utf-8") as f:
                 f.write(txt)
-                # ZATRZASK BINARNY (Atomic Flush)
                 f.flush()
                 os.fsync(f.fileno())
-            print(f"--> Notatka zapisana pomyślnie w: {active_note_path}")
+
+            # --- SCENARIUSZ SUKCESU ---
+            active_note_path = ""
+            entry.delete(0, tk.END)
+            root.withdraw()
+            time.sleep(0.1)
+            trigger_shoot()
         else:
-            print("--> Pominięto zapis (pusta notatka lub brak ścieżki)")
+            # Pusta notatka - po prostu uciekamy bez strzału
+            active_note_path = ""
+            entry.delete(0, tk.END)
+            root.withdraw()
 
     except Exception as e:
+        # --- ETAP 3: SCENARIUSZ BŁĘDU (RED ALERT) ---
         print(f"!!! KRYTYCZNY BŁĄD ZAPISU NOTATKI: {e}")
 
-    # Po zapisie (lub błędzie) czyścimy ścieżkę, by być gotowym na nowy sygnał
-    active_note_path = ""
+        # Wizualna sygnalizacja błędu (Dark Red Implementation)
+        main_frame.config(bg="#8B0000")
+        entry_container.config(bg="#8B0000")
+        entry.config(bg="#8B0000", fg="white")
+
+        # Wyświetlenie komunikatu błędu bezpośrednio w polu wpisywania
+        entry.delete(0, tk.END)
+        entry.insert(0, "SAVE ERROR")
+
+        # Wstrzymanie (1.5s) i reset UI (bez wywoływania trigger_shoot)
+        root.after(1500, reset_ui_after_error)
+
+
+def reset_ui_after_error():
+    """Przywraca oryginalną kolorystykę i chowa okno (bez strzału)"""
+    main_frame.config(bg=BG_COLOR)
+    entry_container.config(bg=ACCENT_COLOR)
+    entry.config(bg="white", fg=TEXT_COLOR)
     entry.delete(0, tk.END)
     root.withdraw()
-    time.sleep(0.1)
-    trigger_shoot()
+
 
 def listen_for_sierra():
-    """Etap 2: Aktywny monitoring RAM (Analogicznie do engine.py)"""
+    """Etap 2: Persistent Mapping & Re-connection Logic (Złoty Standard V89)"""
     k32 = ctypes.windll.kernel32
-    # 64-bit hardening (Złoty Standard V88)
     k32.OpenFileMappingA.restype = ctypes.c_void_p
     k32.MapViewOfFile.restype = ctypes.c_void_p
 
-    print(f"--> Resident Listener: Polling RAM ({NOTE_PATH_MEM_NAME})")
+    pBuf = None
+    hMap = None
+
+    print(f"--> Resident Listener: Persistent Polling RAM ({NOTE_PATH_MEM_NAME})")
 
     while True:
-        try:
-            # ETAP 2/3 FIX: Otwieramy z flagą 0x0006 (0x0002 | 0x0004), aby zezwolić na zapis flagi resetującej
+        # 1. LOGIKA SAMOLECZENIA: Jeśli nie mamy aktywnego bufora, próbujemy go otworzyć
+        if not pBuf:
+            # Otwieramy z flagą 0x0006 (Read/Write)
             hMap = k32.OpenFileMappingA(0x0002 | 0x0004, False, NOTE_PATH_MEM_NAME.encode())
             if hMap:
-                # Mapujemy widok (0x0002 | 0x0004), co teraz jest spójne z uprawnieniami uchwytu hMap
                 pBuf = k32.MapViewOfFile(hMap, 0x0002 | 0x0004, 0, 0, 260)
                 if pBuf:
-                    # Kaganiec 260 bajtów - bezpieczeństwo przed Access Violation
-                    raw_data = ctypes.string_at(pBuf, 260).strip(b'\x00')
+                    print("--> [RAM BRIDGE] Połączono pomyślnie z buforem Sierry.")
+                else:
+                    k32.CloseHandle(hMap)
+                    hMap = None
 
-                    if raw_data:
-                        # ETAP 3 FIX: Przechwytujemy ścieżkę do zmiennej globalnej zanim ją wymażemy
-                        global active_note_path
-                        active_note_path = raw_data.decode('cp1250').strip('\x00')
+        # 2. ULTRA-SZYBKI ODCZYT (Zero System Overhead)
+        if pBuf:
+            try:
+                # Czytamy surowe dane bezpośrednio spod stałego adresu
+                raw_data = ctypes.string_at(pBuf, 260).strip(b'\x00')
+                if raw_data:
+                    global active_note_path
+                    # Dekodujemy polskie znaki i przechwytujemy ścieżkę do lokalnego schowka
+                    active_note_path = raw_data.decode('cp1250').strip('\x00')
 
-                        # 1. Resetujemy flagę w RAM, aby nie zapętlić okna
-                        ctypes.memset(pBuf, 0, 260)
-                        # 2. Wywołujemy pokazanie okna
-                        root.after(0, show_window)
+                    # Zerujemy flagę w RAM, aby okno nie otwierało się w pętli
+                    ctypes.memset(pBuf, 0, 260)
+                    # Wywołujemy okno
+                    root.after(0, show_window)
 
-                    k32.UnmapViewOfFile(pBuf)
+            except Exception:
+                # Jeśli Sierra zostanie zamknięta, pBuf przestanie być ważny
+                k32.UnmapViewOfFile(pBuf)
                 k32.CloseHandle(hMap)
-        except Exception as e:
-            # Ciche ignorowanie błędów RAM, aby nie blokować pętli
-            pass
+                pBuf = hMap = None
+                print("--> [RAM BRIDGE] Utracono połączenie z buforem. Szukanie mostu...")
 
-        # Interwał pollingu - 100ms (Optymalny balans między szybkością a CPU)
         time.sleep(0.1)
 
 
