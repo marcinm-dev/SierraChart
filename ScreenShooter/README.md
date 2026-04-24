@@ -4,7 +4,7 @@ A screenshot tool for Sierra Chart built from three parts that work together. `S
 
 ## Versions
 
-Versions are git tags: `screenshooter-v3`, `screenshooter-v6`, `screenshooter-v10`, `screenshooter-v11`, `screenshooter-v12`, `screenshooter-v13`, `screenshooter-v14`, `screenshooter-v15`, `screenshooter-v16`, `screenshooter-v20`, `screenshooter-v21`.
+Versions are git tags: `screenshooter-v3`, `screenshooter-v6`, `screenshooter-v10`, `screenshooter-v11`, `screenshooter-v12`, `screenshooter-v13`, `screenshooter-v14`, `screenshooter-v15`, `screenshooter-v16`, `screenshooter-v20`, `screenshooter-v21`, `screenshooter-v22`.
 
 - **V3**: First ACSIL study: Control Bar buttons SHOOT and SET FLD, saves the chart image and a three-line text file and starts the Python engine.
 - **V6**: First Python engine: Trade Navigator style header, tinted price and time axes, symbol and contract date parser.
@@ -17,3 +17,4 @@ Versions are git tags: `screenshooter-v3`, `screenshooter-v6`, `screenshooter-v1
 - **V16**: Read the screenshot number from the note and use it as the file name.
 - **V20**: Repaired communication bridge: RAM polling (KISS) instead of events, in the study and in the engine.
 - **V21**: Note window synchronised with the engine: the same RAM polling bridge in the study and in note_shot_RESIDENT.py.
+- **V22**: CPU optimisations of the study.

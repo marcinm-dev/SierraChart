@@ -1,7 +1,7 @@
 #include "sierrachart.h"
 #include <windows.h>
 #include <shellapi.h> // Niezbędne dla ShellExecuteA
-#include <fstream>
+#include <cstdio>
 #include <shobjidl.h> // Niezbędne dla nowoczesnego IFileOpenDialog
 
 // Linkowanie bibliotek systemowych dla Visual Studio 2022 i Sierra Chart Build 2891
@@ -55,15 +55,10 @@ BOOL CALLBACK EnumSierraWindowsProc(HWND hWnd, LPARAM lParam) {
     return TRUE;
 }
 
-void CloseToolValuesIfOpen(HWND hSierraRoot) {
-    static DWORD CachedThreadID = 0; // Cache dla ID wątku
-    if (CachedThreadID == 0) {
-        CachedThreadID = GetWindowThreadProcessId(hSierraRoot, NULL);
-    }
-    
-    if (CachedThreadID != 0) {
-        // Używamy zbuforowanego ID wątku, oszczędzając wywołanie systemowe
-        EnumThreadWindows(CachedThreadID, EnumSierraWindowsProc, 0);
+void CloseToolValuesIfOpen(DWORD threadID) {
+    if (threadID != 0) {
+        // Skanujemy okna tylko w obrębie konkretnego wątku tej instancji Sierry
+        EnumThreadWindows(threadID, EnumSierraWindowsProc, 0);
     }
 }
 
@@ -87,7 +82,7 @@ SCSFExport scsf_TN_Transmitter(SCStudyInterfaceRef sc)
         sc.StudyDescription = "Professional TN-Style Screenshoter with Resident IPC Engine (Edit-Friendly)";
         sc.StudyVersion = 52;
         sc.AutoLoop = 0;
-        sc.UpdateAlways = 1;
+sc.UpdateAlways = 1; // PRZYWRÓCONO: Puls niezbędny do finalizacji zapisu PNG (V89 Fix)
         
         // --- KLUCZOWY STATUS STEALTH ---
         sc.HideStudy = 1; // Wymusza ukrycie wskaźnika w interfejsie (V52 Standard)
@@ -118,8 +113,6 @@ SCSFExport scsf_TN_Transmitter(SCStudyInterfaceRef sc)
     }
   
   
-
-
    // Dynamiczne etykiety przycisków na Control Barze (zawsze aktywne)
     sc.SetCustomStudyControlBarButtonText(ButtonShootID.GetInt(), "SHOOT");
     sc.SetCustomStudyControlBarButtonText(ButtonSetFldID.GetInt(), "SET FLD");
@@ -141,15 +134,17 @@ sc.SetCustomStudyControlBarButtonText(ButtonNoteID.GetInt(), "NOTE");
     static HANDLE hNoteMapPersistent = NULL;   // Uchwyt dla Note Request (Etap 1)
     int& LastSync = sc.GetPersistentInt(99);
 
-    if (Event != 0 || (GetTickCount() - LastSync) > 1000) {
-        LastSync = GetTickCount();
+// --- STAGE 5 FIX: Heartbeat Gate (V89 Optimization) ---
+    // Synchronizacja RAM raz na 1s LUB przy dowolnym zdarzeniu (SHOOT/NOTE/SET FLD)
+    // UpdateAlways = 1 zapewnia puls dla PNG, a ta bramka chroni CPU przed narzutem.
+    if (Event != 0 || sc.IsFullRecalculation || (GetTickCount() - LastSync) > 1000) {
         if (hGlobalMapPersistent == NULL) hGlobalMapPersistent = OpenFileMappingA(FILE_MAP_READ, FALSE, SHARED_MEM_NAME);
 
         if (hGlobalMapPersistent != NULL) {
             char* pBuf = (char*)MapViewOfFile(hGlobalMapPersistent, FILE_MAP_READ, 0, 0, MAX_PATH);
             if (pBuf) {
                 SCString GlobalPathFromRAM = pBuf;
-                // Porównujemy prywatną pamięć wykresu z tym co jest w RAM
+                // Aktualizujemy tylko jeśli ścieżka w RAM jest inna i poprawna
                 if (GlobalPathFromRAM.GetLength() > 3 && GlobalPathFromRAM != LastSeenPath) {
                     LastSeenPath = GlobalPathFromRAM;
                     DefaultSaveFolder.SetString(LastSeenPath.GetChars());
@@ -157,12 +152,10 @@ sc.SetCustomStudyControlBarButtonText(ButtonNoteID.GetInt(), "NOTE");
                 UnmapViewOfFile(pBuf);
             }
         }
+        LastSync = GetTickCount(); // Resetujemy licznik po synchronizacji
     }
    
 
-SCString DynamicNotePath;
-    // [POPRAWKA]: GetString() zwraca const char*, więc nie używamy już .GetChars()
-    DynamicNotePath.Format("%scurrent_note.txt", DefaultSaveFolder.GetString());
 	
     // --- EVENT 28: SET FOLDER (MODERN UI + GLOBAL SYNC) ---
   if (Event == ButtonSetFldID.GetInt())
@@ -193,12 +186,15 @@ SCString DynamicNotePath;
                             }
 
                             // Tworzymy nową mapę i przypisujemy do statycznego uchwytu hGlobalMapPersistent
-                            hGlobalMapPersistent = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, MAX_PATH, SHARED_MEM_NAME);
+hGlobalMapPersistent = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, MAX_PATH, SHARED_MEM_NAME);
                             if (hGlobalMapPersistent) {
                                 char* pBuf = (char*)MapViewOfFile(hGlobalMapPersistent, FILE_MAP_ALL_ACCESS, 0, 0, MAX_PATH);
                                 if (pBuf) {
-                                    memset(pBuf, 0, MAX_PATH); // CZYŚCIMY BUFOR - eliminuje "duchy" starych ścieżek
-                                    memcpy(pBuf, finalPath.GetChars(), finalPath.GetLength()); 
+                                    memset(pBuf, 0, MAX_PATH); 
+                                    // STAGE 3: Weryfikacja poprawności przed kopiowaniem do RAM
+                                    if (finalPath.GetLength() > 3 && finalPath.GetLength() < MAX_PATH) {
+                                        memcpy(pBuf, finalPath.GetChars(), finalPath.GetLength()); 
+                                    }
                                     UnmapViewOfFile(pBuf);
                                 }
                             }
@@ -220,6 +216,10 @@ SCString DynamicNotePath;
 // --- EVENT 30: NOTE (RESIDENT RAM TRIGGER - Etap 1) ---
     if (Event == ButtonNoteID.GetInt())
     {
+        // Generujemy ścieżkę tylko w momencie kliknięcia (Etap 2 Optimization)
+        SCString DynamicNotePath;
+        DynamicNotePath.Format("%scurrent_note.txt", DefaultSaveFolder.GetString());
+
         // 1. Inicjalizacja trwałego uchwytu (jeśli nie istnieje)
         if (hNoteMapPersistent == NULL) {
             hNoteMapPersistent = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, MAX_PATH, NOTE_PATH_MEM_NAME);
@@ -242,37 +242,37 @@ if (hNoteMapPersistent) {
         sc.MenuEventID = 0;
     }
 
-
-// --- EVENT 29: SHOOT (V84 Gold - HWND Hunt & Crosshair Toggle) ---
 if (Event == ButtonShootID.GetInt())
 {
     int MenuIndex = sc.CurrentlySelectedDrawingTool; 
-    static HWND hCachedRoot = NULL; // Cache dla głównego uchwytu okna
-    if (hCachedRoot == NULL) {
-        hCachedRoot = ::GetAncestor((HWND)sc.ChartWindowHandle, GA_ROOT);
-    }
-    HWND hRoot = hCachedRoot;
-
+    
+    // Pobieramy uchwyt okna głównego dynamicznie (jest to operacja bardzo szybka)
+    HWND hRoot = ::GetAncestor((HWND)sc.ChartWindowHandle, GA_ROOT);
 
     if (hRoot != NULL) 
     {
-       // A. Natural Toggle Celownika (Zoptymalizowany Cache V54)
+        // A. Natural Toggle Celownika (Izolowany Cache per Wykres)
         if (MenuIndex == 2) 
         {
-            // Statyczna zmienna przechowuje ID między wywołaniami funkcji
-            static int CachedCrossID = -1; 
+            // Używamy slotu 13 dla CachedCrossID, aby każdy wykres pamiętał własne ID menu
+            int& CachedCrossID = sc.GetPersistentInt(13);
 
-            // Szukamy ID w menu tylko przy pierwszym strzale w danej sesji
-            if (CachedCrossID == -1) 
+            if (CachedCrossID <= 0) // Jeśli cache jest pusty (pierwszy strzał na tym wykresie)
             {
                 CachedCrossID = FindSierraMenuCommandID(hRoot, "Tools", "Crosshair");
             }
             
             if (CachedCrossID > 0) ::PostMessageA(hRoot, WM_COMMAND, CachedCrossID, 0); 
         }
-        // B. V83 HWND Hunt (Zastępuje zawodne GetMenuState)
-        CloseToolValuesIfOpen(hRoot);
+
+        // B. V84 HWND Hunt (Zoptymalizowany pod ID wątku instancji)
+        int& CachedThreadID = sc.GetPersistentInt(14);
+        if (CachedThreadID == 0) {
+            CachedThreadID = (int)GetWindowThreadProcessId(hRoot, NULL);
+        }
+        CloseToolValuesIfOpen((DWORD)CachedThreadID);
     }
+
 
     // --- Reszta logiki (Generowanie ścieżek, zapis PNG/TXT, ShellExecute) pozostaje BEZ ZMIAN ---
     SCDateTime Now = sc.CurrentSystemDateTime;
@@ -295,12 +295,16 @@ if (Event == ButtonShootID.GetInt())
     char windowTitle[512];
     GetWindowTextA((HWND)sc.ChartWindowHandle, windowTitle, 512);
 
-    std::ofstream sidecar(FullTxtPath.GetChars());
-    if (sidecar.is_open()) {
-        sidecar << sc.Symbol.GetChars() << "\n";                       
-        sidecar << sc.GetChartName(sc.ChartNumber).GetChars() << "\n"; 
-        sidecar << windowTitle << "\n";                                
-        sidecar.close(); 
+// STAGE 4: Low-Level I/O (Lekki Sidecar TXT)
+    // Zastąpienie ciężkiego std::ofstream szybką i pewną funkcją systemową
+    FILE* pFile = nullptr;
+    if (fopen_s(&pFile, FullTxtPath.GetChars(), "w") == 0 && pFile != nullptr) 
+    {
+        fprintf(pFile, "%s\n", sc.Symbol.GetChars());
+        fprintf(pFile, "%s\n", sc.GetChartName(sc.ChartNumber).GetChars());
+        fprintf(pFile, "%s\n", windowTitle);
+        
+        fclose(pFile); // Gwarancja natychmiastowego zwolnienia pliku dla engine.py
     }
 
 // [KISS]: Rezygnacja z hSignalEvent oraz ShellExecuteA. 
