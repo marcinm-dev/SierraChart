@@ -48,6 +48,14 @@ CONTINUOUS_CODES = sorted(
     ['C', 'CB', 'CV', 'CBV', 'C-FCCD', 'CS', 'C-FCSS', 'C-FCSS-D', 'C-D', 'CB-D', 'CV-D', 'CBV-D', 'C-FCCD-D', 'CS-D'],
     key=len, reverse=True)
 
+# --- SZTYWNA MAPA SEKWENCJI (Pancerny Skaner V17) ---
+SEQUENCES = [
+    ["12", "11", "10", "9", "8", "7", "6", "5", "2", "3", "4", "2A", "3A", "4A", "0", "01", "1"]
+]
+# Automatyczne generowanie sekwencji od 2 do 14 (np. 20, 21, 22, 23, 24)
+for i in range(2, 15):
+    SEQUENCES.append([str(i * 10 + j) for j in range(5)])
+
 
 # ==============================================================================
 
@@ -107,11 +115,26 @@ class TNRenderer:
         self.font_small = fonts[1]
 
     def apply_axes_tint(self, canvas, frame_x, actual_time_y, width, height, paste_y):
-        """Nakłada szary tint na osie metodą Multiply."""
+        """Nakłada szary tint na osie metodą Multiply z kompensacją jasności (V20)."""
+        # Definiujemy obszary osi (prawa i dół)
+        price_box = (frame_x + 1, paste_y, width, height)
+        time_box = (0, actual_time_y + 1, width, height)
+
+        # 1. Kompensacja jasności (Pre-Multiply Boost)
+        # Rozjaśniamy osie o ok. 13.8% (255/224), aby po mnożeniu przez szary (224)
+        # napisy wróciły do 100% swojej oryginalnej intensywności.
+        for box in [price_box, time_box]:
+            crop = canvas.crop(box)
+            # point() operuje na każdym kanale RGB, zachowując relacje kolorów sub-pixel renderingu
+            brightened = crop.point(lambda p: min(255, int(p * 1.1384)))
+            canvas.paste(brightened, (box[0], box[1]))
+
+        # 2. Standardowy Multiply na rozjaśnionych obszarach (Złoty Standard 224)
         axes_mask = Image.new('RGB', (width, height), COLOR_WHITE)
         mask_draw = ImageDraw.Draw(axes_mask)
-        mask_draw.rectangle([frame_x + 1, paste_y, width, height], fill=COLOR_TN_GOLD)
-        mask_draw.rectangle([0, actual_time_y + 1, width, height], fill=COLOR_TN_GOLD)
+        mask_draw.rectangle(price_box, fill=COLOR_TN_GOLD)
+        mask_draw.rectangle(time_box, fill=COLOR_TN_GOLD)
+
         return ImageChops.multiply(canvas, axes_mask)
 
     def draw_ui_elements(self, canvas, data, frame_x, actual_time_y):
@@ -195,6 +218,10 @@ class TNEngine:
         try:
             with open(txt_path, 'r', encoding='cp1250') as f:
                 lines = [line.strip() for line in f.readlines()]
+                # --- DIAGNOSTYKA (Głośny Kelner V18) ---
+                if len(lines) >= 3:
+                    print(f"--> [SC DATA] Sym: {lines[0]} | Int: {lines[1]}")
+                    print(f"--> [SC TITLE] {lines[2]}")
         except Exception as e:
             print(f"!!! KRYTYCZNY BŁĄD ODCZYTU METADANYCH TXT: {e}")
             return
@@ -209,6 +236,7 @@ class TNEngine:
             try:
                 with open(note_path, 'r', encoding='utf-8') as f:
                     note_content = f.read().strip()
+                    print(f"--> [NOTE CONTENT] Received: '{note_content}'")
                 try:
                     os.remove(note_path)
                 except Exception as e:
@@ -295,14 +323,31 @@ class TNEngine:
         canvas = self.renderer.apply_axes_tint(canvas, frame_x, actual_time_y, canvas_w, canvas_h, HEADER_H)
         self.renderer.draw_ui_elements(canvas, data, frame_x, actual_time_y)
 
-        # Zapis i sprzątanie - Logika Screenshot ID (V15 - Miliseconds & Atomic Flush)
+        # Zapis i sprzątanie - Logika Screenshot ID (V17 - Sequential Automation)
+        final_fn = ""
         if data['note']:
-            # Jeśli jest notatka, nazwa to np. 1.png (zgodnie z Promptem 16)
+            # Priorytet 1: Ręczna notatka (zawsze nadpisuje automat)
             final_fn = f"{data['note']}.png"
         else:
-            # Przywrócenie precyzji milisekundowej dla Fallback (Standard Rapid-Fire V1)
-            ms_stamp = time.strftime('%H%M%S') + f"_{int(time.time() * 1000) % 1000:03d}"
-            final_fn = f"FINAL_{symbol_raw}_{ms_stamp}.png"
+            # Priorytet 2: Pancerny Skaner Sekwencji
+            watch_dir = os.path.dirname(raw_path)
+            # Pobieramy zbiór nazw plików .png bez rozszerzeń
+            existing_files = {f.replace(".png", "") for f in os.listdir(watch_dir) if f.endswith(".png")}
+
+            found_num = None
+            for seq in SEQUENCES:
+                for num in seq:
+                    if num not in existing_files:
+                        found_num = num
+                        break
+                if found_num: break
+
+            if found_num:
+                final_fn = f"{found_num}.png"
+            else:
+                # Priorytet 3: Fallback (Milisekundy), jeśli wszystkie sekwencje do 14 są pełne
+                ms_stamp = time.strftime('%H%M%S') + f"_{int(time.time() * 1000) % 1000:03d}"
+                final_fn = f"FINAL_{symbol_raw}_{ms_stamp}.png"
 
         final_out_path = os.path.join(os.path.dirname(raw_path), final_fn)
         canvas.save(final_out_path)
