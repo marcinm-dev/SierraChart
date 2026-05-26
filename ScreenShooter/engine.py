@@ -64,8 +64,14 @@ class MetadataParser:
 
     @staticmethod
     def parse_interval(header):
+        # Dodanie brakujących interwałów wyższego rzędu
+        if "Yearly" in header: return "Yearly"
+        if "Quarterly" in header: return "Quarterly"
+        if "Monthly" in header: return "Monthly"
         if "Daily" in header: return "Daily"
         if "Weekly" in header: return "Weekly"
+
+        # Obsługa minut pozostaje bez zmian
         match = re.search(r'(\d+)\s*Min', header, re.IGNORECASE)
         return f"{match.group(1)} minute" if match else "Custom"
 
@@ -142,11 +148,16 @@ class TNRenderer:
         draw = ImageDraw.Draw(canvas)
         w, h = canvas.size
 
-        # 1. Solid Corner i Header Bar
+        # 1. Solid Corner i Header Bar - ZŁOTY STANDARD V56
         draw.rectangle([frame_x + 1, actual_time_y + 1, w, h], fill=COLOR_TN_GOLD)
         draw.rectangle([0, 0, w, HEADER_H], fill=COLOR_TN_GOLD)
 
+        # Linia domykająca ramkę wykresu (Zgodnie z Twoim poprawionym snippetem)
+        # RGB(128, 128, 128), grubość 1px, zasięg ograniczony do pola wykresu (0 do frame_x)
+        draw.line([(0, HEADER_H), (frame_x, HEADER_H)], fill=(128, 128, 128), width=1)
+
         # 2. Logo
+
         if self.logo:
             canvas.paste(self.logo, (LOGO_OFFSET_X, (HEADER_H - LOGO_TARGET_H) // 2), self.logo)
 
@@ -164,7 +175,8 @@ class TNRenderer:
 # --- ZASOBY REZYDENTNE (Ładowane raz) ---
 SC_LOGO = None
 try:
-    sc_icon_path = os.path.join(os.path.dirname(__file__), LOGO_FILENAME)
+    # Zmiana ścieżki: celowanie w podfolder Logo_storage
+    sc_icon_path = os.path.join(os.path.dirname(__file__), "Logo_storage", LOGO_FILENAME)
     temp_icon = Image.open(sc_icon_path).convert("RGBA")
     target_w = int(LOGO_TARGET_H * (temp_icon.size[0] / temp_icon.size[1]))
     SC_LOGO = temp_icon.resize((target_w, LOGO_TARGET_H), Image.Resampling.LANCZOS)
@@ -316,12 +328,88 @@ class TNEngine:
         raw_img = Image.open(raw_path).convert("RGB")
         frame_x, frame_y = MetadataParser.find_solid_frame(raw_img)
         canvas_w, raw_h = raw_img.size
+
         canvas_h = HEADER_H + raw_h + BOTTOM_PADDING
         canvas = Image.new('RGB', (canvas_w, canvas_h), COLOR_WHITE)
         canvas.paste(raw_img, (0, HEADER_H))
+
+        # Kalkulacja fizycznej osi czasu (Anchor Point dla retuszu dołu)
         actual_time_y = HEADER_H + frame_y
+
+        # ======================================================================
+        # ZINTEGROWANY SYSTEM RETUSZU ADAPTACYJNEGO (V65 - Axis Anchor Standard)
+        # ======================================================================
+        draw_retouch = ImageDraw.Draw(canvas)
+
+        # Wspólne parametry detekcji i offsetu (V59 Global Standard)
+        def is_ink(p):
+            return p != (255, 255, 255) and p != (128, 128, 128)
+
+        SAFETY_OFFSET_X = frame_x + 3
+
+        # ======================================================================
+        # ZINTEGROWANY SYSTEM RETUSZU ADAPTACYJNEGO (V68 - Surgical Independence)
+        # ======================================================================
+        draw_retouch = ImageDraw.Draw(canvas)
+
+        # --- MODUŁ 1: RETUSZ GÓRNEJ KRAWĘDZI (ZAMROŻONY - V59) ---
+        roi_y_top = HEADER_H
+        top_lines_to_erase = 0
+        top_first_ink_x = canvas_w
+
+        for y in range(roi_y_top, roi_y_top + 16):  # ZMIANA: Zwiększono zakres z 11 na 16 dla symetrii V69
+            row_has_ink = False
+            for x in range(SAFETY_OFFSET_X, canvas_w):
+                if is_ink(canvas.getpixel((x, y))):
+                    row_has_ink = True
+                    if x < top_first_ink_x: top_first_ink_x = x
+            if y == roi_y_top and not row_has_ink: break
+            if row_has_ink:
+                top_lines_to_erase = (y - roi_y_top) + 1
+            elif top_lines_to_erase > 0:
+                break
+
+        if top_lines_to_erase > 0:
+            draw_retouch.rectangle(
+                [max(frame_x + 1, top_first_ink_x), roi_y_top, canvas_w, roi_y_top + top_lines_to_erase],
+                fill=COLOR_WHITE)
+
+        # --- MODUŁ 2: RETUSZ DOLNEJ KRAWĘDZI (V67 - 2px Offset & Independence) ---
+        roi_y_trigger = actual_time_y - 2
+        bottom_lines_to_erase = 0
+        bottom_first_ink_x = canvas_w
+        has_bottom_collision = False
+
+        # KROK 1: Detekcja Pozioma (Wyzwalacz) 3px powyżej osi (Pomiary PixPsy)
+        for x in range(SAFETY_OFFSET_X, canvas_w):
+            if is_ink(canvas.getpixel((x, roi_y_trigger))):
+                has_bottom_collision = True
+                if x < bottom_first_ink_x: bottom_first_ink_x = x
+
+        # KROK 2: Wyznaczanie wysokości uciętej czcionki
+        if has_bottom_collision:
+            for y in range(roi_y_trigger, roi_y_trigger - 16, -1):
+                row_has_ink = False
+                for x in range(SAFETY_OFFSET_X, canvas_w):
+                    if is_ink(canvas.getpixel((x, y))):
+                        row_has_ink = True
+                        if x < bottom_first_ink_x: bottom_first_ink_x = x
+                if row_has_ink:
+                    bottom_lines_to_erase = (actual_time_y - y) + 1
+                elif bottom_lines_to_erase > 0:
+                    break
+
+        # EGZEKUCJA RETUSZU DOŁU (Niezależna od góry)
+        if bottom_lines_to_erase > 0:
+            draw_retouch.rectangle(
+                [max(frame_x + 1, bottom_first_ink_x), actual_time_y - bottom_lines_to_erase + 1, canvas_w,
+                 actual_time_y], fill=COLOR_WHITE)
+        # ======================================================================
+
         canvas = self.renderer.apply_axes_tint(canvas, frame_x, actual_time_y, canvas_w, canvas_h, HEADER_H)
         self.renderer.draw_ui_elements(canvas, data, frame_x, actual_time_y)
+
+        # (Usunięto nadmiarową linię - logika przeniesiona do draw_ui_elements dla czystości obrazu)
 
         # Zapis i sprzątanie - Logika Screenshot ID (V17 - Sequential Automation)
         final_fn = ""

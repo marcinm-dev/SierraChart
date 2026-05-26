@@ -4,7 +4,7 @@ A screenshot tool for Sierra Chart built from three parts that work together. `S
 
 ## Versions
 
-Versions are git tags: `screenshooter-v3`, `screenshooter-v6`, `screenshooter-v10`, `screenshooter-v11`, `screenshooter-v12`, `screenshooter-v13`, `screenshooter-v14`, `screenshooter-v15`, `screenshooter-v16`, `screenshooter-v20`, `screenshooter-v21`, `screenshooter-v22`, `screenshooter-v23`, `screenshooter-v24`.
+Versions are git tags: `screenshooter-v3`, `screenshooter-v6`, `screenshooter-v10`, `screenshooter-v11`, `screenshooter-v12`, `screenshooter-v13`, `screenshooter-v14`, `screenshooter-v15`, `screenshooter-v16`, `screenshooter-v20`, `screenshooter-v21`, `screenshooter-v22`, `screenshooter-v23`, `screenshooter-v24`, `screenshooter-v26`.
 
 - **V3**: First ACSIL study: Control Bar buttons SHOOT and SET FLD, saves the chart image and a three-line text file and starts the Python engine.
 - **V6**: First Python engine: Trade Navigator style header, tinted price and time axes, symbol and contract date parser.
@@ -20,3 +20,4 @@ Versions are git tags: `screenshooter-v3`, `screenshooter-v6`, `screenshooter-v1
 - **V22**: CPU optimisations of the study.
 - **V23**: Note window: error handling, singleton lock and CPU optimisations.
 - **V24**: Engine: sequential screenshot number scanner and diagnostic output.
+- **V26**: Engine: retouch of price labels cut off at the top and bottom of the price axis, interval detection for M1, Q1 and Y1.
