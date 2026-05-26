@@ -43,6 +43,12 @@ CONTINUOUS_MAP = {
     "[CBV]": "-067"
 }
 
+# --- SŁOWNIK NAZW INSTRUMENTÓW (odporna na zmiany SC) ---  # ← ZMIANA
+INSTRUMENT_NAMES = {
+    'ES': 'E-mini S&P 500',
+    # Dodawaj kolejne instrumenty w tym miejscu w razie potrzeby
+}
+
 # Kod kontynuacyjny sortowany malejąco (dla poprawnego dopasowania)
 CONTINUOUS_CODES = sorted(
     ['C', 'CB', 'CV', 'CBV', 'C-FCCD', 'CS', 'C-FCSS', 'C-FCSS-D', 'C-D', 'CB-D', 'CV-D', 'CBV-D', 'C-FCCD-D', 'CS-D'],
@@ -52,9 +58,9 @@ CONTINUOUS_CODES = sorted(
 SEQUENCES = [
     ["12", "11", "10", "9", "8", "7", "6", "5", "2", "3", "4", "2A", "3A", "4A", "0", "01", "1"]
 ]
-# Automatyczne generowanie sekwencji od 2 do 14 (np. 20, 21, 22, 23, 24)
+# Automatyczne generowanie sekwencji od 2 do 14 (np. 24, 23, 22, 21, 20) # ← ZMIANA
 for i in range(2, 15):
-    SEQUENCES.append([str(i * 10 + j) for j in range(5)])
+    SEQUENCES.append([str(i * 10 + j) for j in range(4, -1, -1)])
 
 
 # ==============================================================================
@@ -279,42 +285,39 @@ class TNEngine:
             display_symbol = symbol_base
 
         core_ticker = symbol_base[:-3] if re.search(r'[A-Z]\d{2}$', symbol_base) else symbol_base
-        final_desc = ""
-        if "|" in full_window_title:
-            raw_desc = full_window_title.split("|")[-1].strip()
-            date_pattern = r'\((\w{3})(\d{2})\)'
-            date_match = re.search(date_pattern, raw_desc)
-            formatted_date = f"{date_match.group(1)} 20{date_match.group(2)}" if date_match else ""
-            clean_desc = re.sub(date_pattern, '', raw_desc).strip()
 
-            for exch in US_EXCHANGES:
-                clean_desc = re.sub(rf'\s*-\s*{exch}', f' @ {exch}', clean_desc, flags=re.IGNORECASE)
+        # ← ZMIANA: Giełda zawsze z symbolu (ESM26-CME → CME), odporna na zmiany SC
+        exchange_raw = symbol_raw.split("-")[1] if "-" in symbol_raw else "CME"
+        exchange = re.sub(r'\[.*?\]', '', exchange_raw).strip()
 
-            if core_ticker:
-                clean_desc = re.sub(rf'\b{core_ticker}\b', '', clean_desc, flags=re.IGNORECASE).strip()
+        # ← ZMIANA: Data zawsze z nawiasów w tytule — jedyna stabilna forma
+        date_pattern = r'\((\w{3})(\d{2})\)'
+        date_match = re.search(date_pattern, full_window_title)
+        formatted_date = f"{date_match.group(1)} 20{date_match.group(2)}" if date_match else ""
 
-            # --- AGRESYWNY FILTR DAT DLA [C] (V16 - Poprawne Wcięcia) ---
-            if is_continuous:
-                months_to_scrub = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec',
-                                   'January', 'February', 'March', 'April', 'June', 'July', 'August', 'September',
-                                   'October', 'November', 'December']
-                for month in months_to_scrub:
-                    clean_desc = re.sub(rf'\b{month}\b', '', clean_desc, flags=re.IGNORECASE)
-                clean_desc = re.sub(r'\b20\d{2}\b', '', clean_desc)
-                clean_desc = re.sub(r"'\d{2}\b", '', clean_desc)
+        # ← ZMIANA: Lookup → Fallback SC dla nieznanych instrumentów
+        if core_ticker in INSTRUMENT_NAMES:
+            product_name = INSTRUMENT_NAMES[core_ticker]
+        else:
+            product_name = core_ticker
+            if "|" in full_window_title:
+                raw_desc = full_window_title.split("|")[-1].strip()
+                raw_desc = re.sub(date_pattern, '', raw_desc).strip()
+                for exch in US_EXCHANGES:
+                    raw_desc = re.sub(rf'\s*-\s*{exch}.*', '', raw_desc, flags=re.IGNORECASE)
+                raw_desc = re.sub(r'\b(FUTURES|Index|Delayed|Real-time|Streaming)\b', '', raw_desc, flags=re.IGNORECASE)
+                raw_desc = re.sub(rf'\b{core_ticker}\b', '', raw_desc, flags=re.IGNORECASE)
+                raw_desc = re.sub(r'\b20\d{2}\b', '', raw_desc)
+                raw_desc = re.sub(r'\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\w*\b', '', raw_desc, flags=re.IGNORECASE)
+                product_name = re.sub(r'\s+', ' ', raw_desc).strip('- ').strip()
 
-            clean_desc = re.sub(r'\s+', ' ', clean_desc).strip('- ').strip()
+        # ← ZMIANA: Konstrukcja final_desc
+        if not is_continuous and formatted_date:
+            final_desc = f"{product_name} {formatted_date} @ {exchange}"
+        else:
+            final_desc = f"{product_name} @ {exchange}"
+        final_desc = re.sub(r'\s+', ' ', final_desc).strip()
 
-            if not is_continuous and formatted_date:
-                exch_pat = rf' @ ({"|".join(US_EXCHANGES)})'
-                exch_match = re.search(exch_pat, clean_desc, flags=re.IGNORECASE)
-                if exch_match:
-                    at_pos = exch_match.start()
-                    final_desc = f"{clean_desc[:at_pos].strip()} {formatted_date}{clean_desc[at_pos:]}"
-                else:
-                    final_desc = f"{clean_desc} {formatted_date}"
-            else:
-                final_desc = clean_desc
 
         # Paczka danych dla renderera
         data = {
