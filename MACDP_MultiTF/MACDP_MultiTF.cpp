@@ -1,21 +1,22 @@
 #include "sierrachart.h"
 
-SCDLLName("MACDP_MultiTF")
+SCDLLName("MACDP_MultiTF2")
 
-SCSFExport scsf_MACDP_MultiTF(SCStudyInterfaceRef sc)
+SCSFExport scsf_MACDP_MultiTF2(SCStudyInterfaceRef sc)
 {
-    // Subgraph[0] — rysowany na bieżącym wykresie (mapowane wartości HTF)
-    // Subgraph[1..4] — storage wewnętrzny indeksowany po barach REF wykresu
-    SCSubgraphRef Predictor  = sc.Subgraph[0];
-    SCSubgraphRef FastEMA    = sc.Subgraph[1];
-    SCSubgraphRef SlowEMA    = sc.Subgraph[2];
-    SCSubgraphRef SignalLine = sc.Subgraph[3];
-    SCSubgraphRef RefMACDP   = sc.Subgraph[4];
+    // Sloty HTF: 0=Q1, 1=Monthly, 2=W1, 3=D1, 4=H4, 5=H1, 6=M20
+    // Subgraph[i]            = linia Predictor dla slotu i (widoczna na biezacym wykresie)
+    // Subgraph[i].Arrays[0]  = FastEMA    (storage per-ref-bar)
+    // Subgraph[i].Arrays[1]  = SlowEMA    (storage per-ref-bar)
+    // Subgraph[i].Arrays[2]  = SignalLine (storage per-ref-bar)
+    // Subgraph[i].Arrays[3]  = RefMACDP   (gotowa wartosc MACDP per ref bar)
+    // PersistentInt(0..6)    = refChartNumber per slot
+    // PersistentInt(10..16)  = active state per slot (1=wlaczony, 0=wylaczony)
 
     if (sc.SetDefaults)
     {
-        sc.GraphName = "DiNapoli MACD Predictor Multi-TF";
-        sc.AutoLoop = 0;             // Manual looping — dwie osobne pętle: EMA ref + mapowanie
+        sc.GraphName = "DiNapoli MACD Predictor Multi-TF Manager";
+        sc.AutoLoop = 0;           // Manual looping — wiele osobnych petli per HTF
         sc.UpdateAlways = 0;
         sc.GraphRegion = 0;
 
@@ -23,186 +24,228 @@ SCSFExport scsf_MACDP_MultiTF(SCStudyInterfaceRef sc)
         sc.DisplayStudyInputValues = 0;
         sc.GlobalDisplayStudySubgraphsNameAndValue = 1;
 
-        sc.Input[0].Name = "Numer Przycisku";
-        sc.Input[0].SetInt(3);
+        // 7 inputow na numery przyciskow (Q1→M20, numeracja od 6)
+        sc.Input[0].Name = "Przycisk Quarterly";   sc.Input[0].SetInt(6);
+        sc.Input[1].Name = "Przycisk Monthly";     sc.Input[1].SetInt(7);
+        sc.Input[2].Name = "Przycisk W1";          sc.Input[2].SetInt(8);
+        sc.Input[3].Name = "Przycisk D1";          sc.Input[3].SetInt(9);
+        sc.Input[4].Name = "Przycisk H4";          sc.Input[4].SetInt(10);
+        sc.Input[5].Name = "Przycisk H1";          sc.Input[5].SetInt(11);
+        sc.Input[6].Name = "Przycisk M20";         sc.Input[6].SetInt(12);
+        sc.Input[7].Name = "Min Bars HTF";         sc.Input[7].SetInt(30);
+        sc.Input[8].Name = "Ukryj wykresy referencyjne (HideNewChart)";
+        sc.Input[8].SetYesNo(1);   // domyslnie ukryte
 
-        sc.Input[1].Name = "HTF Interwal";
-        sc.Input[1].SetCustomInputStrings("M20;H1;H4;D1;W1;Monthly;Quarterly");
-        sc.Input[1].SetCustomInputIndex(3);   // domyslnie D1
+        const char* SGNames[7] = {
+            "MACDP Q1", "MACDP Monthly", "MACDP W1", "MACDP D1",
+            "MACDP H4", "MACDP H1",     "MACDP M20"
+        };
 
-        sc.Input[2].Name = "Min Bars HTF";
-        sc.Input[2].SetInt(30);
-
-        Predictor.Name = "MACDP HTF";
-        Predictor.DrawStyle = DRAWSTYLE_LINE;
-        Predictor.PrimaryColor = RGB(255, 165, 0);
-        Predictor.LineWidth = 1;
-        Predictor.GraphicalDisplacement = 1;
-        Predictor.DisplayNameValueInDataLine = 0;
-        Predictor.DisplayNameValueInWindowsFlags = 1;
-        Predictor.IncludeInSpreadsheet = 0;   // Spreadsheet Guard
-        Predictor.IncludeInStudySummary = 0;
-        Predictor.LineLabel = LL_DISPLAY_VALUE | LL_VALUE_ALIGN_VALUES_SCALE | LL_VALUE_ALIGN_CENTER;
-
-        FastEMA.Name    = "FastEMA_ref";   FastEMA.DrawStyle    = DRAWSTYLE_IGNORE;
-        SlowEMA.Name    = "SlowEMA_ref";   SlowEMA.DrawStyle    = DRAWSTYLE_IGNORE;
-        SignalLine.Name = "Signal_ref";    SignalLine.DrawStyle  = DRAWSTYLE_IGNORE;
-        RefMACDP.Name   = "RefMACDP";      RefMACDP.DrawStyle    = DRAWSTYLE_IGNORE;
+        for (int i = 0; i < 7; i++)
+        {
+            sc.Subgraph[i].Name        = SGNames[i];
+            sc.Subgraph[i].DrawStyle   = DRAWSTYLE_IGNORE;    // ukryty dopoki przycisk nie wcisniety
+            sc.Subgraph[i].PrimaryColor = RGB(255, 165, 0);   // domyslny kolor — uzytkownik zmieni pozniej
+            sc.Subgraph[i].LineWidth   = 1;
+            sc.Subgraph[i].GraphicalDisplacement = 1;
+            sc.Subgraph[i].DisplayNameValueInDataLine    = 0;
+            sc.Subgraph[i].DisplayNameValueInWindowsFlags = 1;
+            sc.Subgraph[i].IncludeInSpreadsheet  = 0;         // Spreadsheet Guard
+            sc.Subgraph[i].IncludeInStudySummary = 0;
+            sc.Subgraph[i].LineLabel = LL_DISPLAY_VALUE | LL_VALUE_ALIGN_VALUES_SCALE | LL_VALUE_ALIGN_CENTER;
+        }
 
         return;
     }
 
-    // --- PERSISTENT VARIABLES ---
-    int& refChartNumber = sc.GetPersistentInt(1);
-    int& MasterState    = sc.GetPersistentInt(10);
-    int& Initialized    = sc.GetPersistentInt(11);
-    int& LastHideStudy  = sc.GetPersistentInt(12);
-
-    int Btn     = sc.Input[0].GetInt();
-    int HTFIdx  = sc.Input[1].GetIndex();
-    int MinBars = sc.Input[2].GetInt();
-
-    // --- ARCHITEKTURA MASTER STATE — INIT ---
-    if (Initialized == 0)
+    // --- CLEANUP: zamknij wszystkie ref wykresy przy usuwaniu wskaznika z wykresu ---
+    if (sc.LastCallToFunction)
     {
-        MasterState   = !sc.HideStudy;
-        LastHideStudy = sc.HideStudy;
-        Initialized   = 1;
+        for (int i = 0; i < 7; i++)
+        {
+            int& refNum = sc.GetPersistentInt(i);
+            if (refNum != 0)
+            {
+                sc.CloseChart(refNum);
+                refNum = 0;
+            }
+        }
+        return;
     }
 
-    // --- SPRZĘŻENIE ZWROTNE (AutoLoop=0: funkcja wywoluje sie raz na cykl — bez warunku na sc.Index) ---
-    if (sc.MenuEventID == Btn)
+    // --- STALE PARAMETRY HTF (wspolne dla wszystkich instancji, const = bezpieczne) ---
+    static const int HTFIsIntraday[7] = {0, 0, 0, 0, 1, 1, 1};
+
+    static const int HTFBarPeriod[7]  = {
+        HISTORICAL_CHART_PERIOD_QUARTERLY,  // slot 0: Q1
+        HISTORICAL_CHART_PERIOD_MONTHLY,    // slot 1: Monthly
+        HISTORICAL_CHART_PERIOD_WEEKLY,     // slot 2: W1
+        HISTORICAL_CHART_PERIOD_DAYS,       // slot 3: D1
+        0, 0, 0                             // slot 4-6: intraday (nieuzywane)
+    };
+
+    static const int HTFBarSeconds[7] = {
+        0, 0, 0, 0,     // slot 0-3: daily (nieuzywane)
+        240 * 60,        // slot 4: H4
+        60  * 60,        // slot 5: H1
+        20  * 60         // slot 6: M20
+    };
+
+    static const char* HTFBtnLabels[7] = {
+        "MACD Q1", "MACD MO", "MACD W1", "MACD D1", "MACD H4", "MACD H1", "MACD M20"
+    };
+
+    // Hardkodowane stale DiNapolego (replica TradeNavigatora)
+    static const double alphaFast   = 0.213;
+    static const double alphaSlow   = 0.108;
+    static const double alphaSignal = 0.199;
+    static const double denominator = 0.105;
+
+    int MinBars = sc.Input[7].GetInt();
+
+    // --- WYKRYWANIE ZDARZENIA PRZYCISKU ---
+    // sc.MenuEventID == numer przycisku ktory zostal wcisniety
+    for (int i = 0; i < 7; i++)
     {
-        MasterState = !MasterState;
-        if (MasterState == 1) sc.FlagFullRecalculate = 1;
-    }
-    else if (sc.HideStudy != LastHideStudy)
-    {
-        MasterState = !sc.HideStudy;
-        if (MasterState == 1) sc.FlagFullRecalculate = 1;
+        if (sc.MenuEventID != sc.Input[i].GetInt()) continue;
+
+        int& active      = sc.GetPersistentInt(10 + i);
+        int& refChartNum = sc.GetPersistentInt(i);
+
+        active = !active;   // toggle
+
+        if (active == 1)
+        {
+            // Wlaczenie: zaplanuj otwarcie ref wykresu i pelne przeliczenie
+            sc.FlagFullRecalculate = 1;
+        }
+        else
+        {
+            // Wylaczenie: zamknij ref wykres, natychmiast ukryj linie
+            if (refChartNum != 0)
+            {
+                sc.CloseChart(refChartNum);
+                refChartNum = 0;
+            }
+            sc.Subgraph[i].DrawStyle = DRAWSTYLE_IGNORE;
+        }
+        break;   // tylko jeden przycisk pasuje na raz
     }
 
-    // --- OTWIERANIE WYKRESU REFERENCYJNEGO (tylko przy pelnym przeliczeniu) ---
+    // --- OTWIERANIE REF WYKRESOW DLA AKTYWNYCH SLOTOW (tylko przy pelnym przeliczeniu) ---
     if (sc.IsFullRecalculation)
     {
-        s_ACSOpenChartParameters params;
-        params.PriorChartNumber = refChartNumber;   // reuse — efektywny lookup
-        params.Symbol   = sc.GetRealTimeSymbol();   // ten sam symbol co biezacy wykres
-        params.DaysToLoad = 0;                      // tyle samo historii co wykres macierzysty
-        params.HideNewChart = 0;                    // ← ZMIANA: tymczasowo widoczny do analizy (docelowo: 1)
-        params.UpdatePriorChartNumberParametersToMatch = 1;
-
-        if (HTFIdx <= 2)   // M20=0, H1=1, H4=2 — intraday
+        for (int i = 0; i < 7; i++)
         {
-            params.ChartDataType = INTRADAY_DATA;
-            params.IntradayBarPeriodType = IBPT_DAYS_MINS_SECS;
-            if      (HTFIdx == 0) params.IntradayBarPeriodLength = 20 * 60;    // M20: 1200s
-            else if (HTFIdx == 1) params.IntradayBarPeriodLength = 60 * 60;    // H1:  3600s
-            else                  params.IntradayBarPeriodLength = 240 * 60;   // H4: 14400s
-        }
-        else               // D1=3, W1=4, Monthly=5, Quarterly=6
-        {
-            params.ChartDataType = DAILY_DATA;
-            if      (HTFIdx == 3) params.HistoricalChartBarPeriod = HISTORICAL_CHART_PERIOD_DAYS;
-            else if (HTFIdx == 4) params.HistoricalChartBarPeriod = HISTORICAL_CHART_PERIOD_WEEKLY;
-            else if (HTFIdx == 5) params.HistoricalChartBarPeriod = HISTORICAL_CHART_PERIOD_MONTHLY;
-            else                  params.HistoricalChartBarPeriod = HISTORICAL_CHART_PERIOD_QUARTERLY;
-        }
+            if (sc.GetPersistentInt(10 + i) == 0) continue;   // slot nieaktywny
 
-        refChartNumber = sc.OpenChartOrGetChartReference(params);
+            int& refChartNum = sc.GetPersistentInt(i);
+
+            s_ACSOpenChartParameters params;
+            params.PriorChartNumber = refChartNum;             // reuse jesli juz otwarty
+            params.Symbol   = sc.GetRealTimeSymbol();
+            params.DaysToLoad = 0;
+            params.HideNewChart = sc.Input[8].GetYesNo();
+            params.UpdatePriorChartNumberParametersToMatch = 1;
+
+            if (HTFIsIntraday[i])
+            {
+                params.ChartDataType         = INTRADAY_DATA;
+                params.IntradayBarPeriodType  = IBPT_DAYS_MINS_SECS;
+                params.IntradayBarPeriodLength = HTFBarSeconds[i];
+            }
+            else
+            {
+                params.ChartDataType           = DAILY_DATA;
+                params.HistoricalChartBarPeriod = (HistoricalChartBarPeriodEnum)HTFBarPeriod[i];
+            }
+
+            refChartNum = sc.OpenChartOrGetChartReference(params);
+        }
     }
 
-    // --- POBIERANIE DANYCH + GUARD CONDITIONS + OBLICZENIA ---
-    if (refChartNumber != 0)
+    // --- OBLICZENIA I MAPOWANIE DLA KAZDEGO AKTYWNEGO SLOTA ---
+    for (int i = 0; i < 7; i++)
     {
+        int& active      = sc.GetPersistentInt(10 + i);
+        int& refChartNum = sc.GetPersistentInt(i);
+
+        if (active == 0 || refChartNum == 0) continue;
+
         SCGraphData RefData;
-        // GetChartBaseData: automatycznie triggeruje pelne przeliczenie gdy ref wykres skonczy ladowanie
-        sc.GetChartBaseData(refChartNumber, RefData);
+        sc.GetChartBaseData(refChartNum, RefData);   // auto-trigger gdy ref wykres skonczy ladowanie
         SCFloatArrayRef RefClose = RefData[SC_LAST];
         int refSize = RefClose.GetArraySize();
 
-        if (refSize >= MinBars && refSize < sc.ArraySize)
+        // Guard conditions
+        if (refSize == 0) continue;   // dane sie laduja — GetChartBaseData wywoła auto-trigger
+
+        if (refSize < MinBars)
         {
-            // --- PETLA EMA NA BARACH REF WYKRESU ---
-            // Subgraphy [1..4] uzywane jako storage per-ref-bar (indeksy 0..refSize-1)
-            // Gwarantowane: refSize < sc.ArraySize, wiec nie wychodzimy poza tablice
-            static const double alphaFast   = 0.213;   // ~2/(8.3896+1)  — replica TradeNavigator
-            static const double alphaSlow   = 0.108;   // ~2/(17.5185+1)
-            static const double alphaSignal = 0.199;   // ~2/(9.0503+1)
-            static const double denominator = 0.105;   // alphaFast - alphaSlow
+            sc.AddMessageToLog("MACDP_MultiTF2: za malo barow HTF — zwieksz zakres danych lub zmniejsz Min Bars.", 0);
+            continue;
+        }
 
-            // Przy pelnym recalc: od 0; przy przyrostowym: tylko ostatnie 2 bary ref
-            int calcFrom = sc.IsFullRecalculation ? 0 : max(0, refSize - 2);
+        if (refSize >= sc.ArraySize)
+        {
+            sc.AddMessageToLog("MACDP_MultiTF2: ref chart ma wiecej barow niz biezacy — sprawdz dobor HTF.", 0);
+            continue;
+        }
 
-            for (int d = calcFrom; d < refSize; d++)
+        // Storage EMA w Arrays biezacego subgrafu (indeksowane po barach ref wykresu)
+        SCFloatArrayRef FastEMA    = sc.Subgraph[i].Arrays[0];
+        SCFloatArrayRef SlowEMA    = sc.Subgraph[i].Arrays[1];
+        SCFloatArrayRef SignalLine = sc.Subgraph[i].Arrays[2];
+        SCFloatArrayRef RefMACDP   = sc.Subgraph[i].Arrays[3];
+
+        // Petla EMA na barach ref wykresu
+        // Pelny recalc: od 0 | Przyrostowy: tylko ostatnie 2 bary ref (live bar + poprzedni)
+        int calcFrom = sc.IsFullRecalculation ? 0 : max(0, refSize - 2);
+
+        for (int d = calcFrom; d < refSize; d++)
+        {
+            if (d == 0)
             {
-                if (d == 0)
-                {
-                    FastEMA[0]    = RefClose[0];
-                    SlowEMA[0]    = RefClose[0];
-                    SignalLine[0] = 0;
-                    RefMACDP[0]   = 0;
-                    continue;
-                }
-
-                FastEMA[d]    = (float)(RefClose[d] * alphaFast    + FastEMA[d-1]    * (1.0 - alphaFast));
-                SlowEMA[d]    = (float)(RefClose[d] * alphaSlow    + SlowEMA[d-1]    * (1.0 - alphaSlow));
-
-                double macd   = (double)FastEMA[d] - (double)SlowEMA[d];
-                SignalLine[d] = (float)(macd * alphaSignal + SignalLine[d-1] * (1.0 - alphaSignal));
-
-                if (d >= MinBars)
-                {
-                    double rawPredictor = (SignalLine[d] - FastEMA[d] * 0.787 + SlowEMA[d] * 0.892) / denominator;
-                    RefMACDP[d] = sc.RoundToTickSize((float)rawPredictor);
-                }
-                else
-                {
-                    RefMACDP[d] = 0;
-                }
+                FastEMA[0]    = RefClose[0];
+                SlowEMA[0]    = RefClose[0];
+                SignalLine[0] = 0;
+                RefMACDP[0]   = 0;
+                continue;
             }
 
-            // --- PETLA MAPOWANIA NA BARY BIEZACEGO WYKRESU ---
-            // GetNearestMatchForDateTimeIndex: wiele barow M20 tego samego dnia → ten sam refIdx D1
-            // Efekt "schodkow" wynika automatycznie — zero dodatkowej logiki
-            int mapFrom = sc.IsFullRecalculation ? 0 : sc.UpdateStartIndex;
+            FastEMA[d]    = (float)(RefClose[d] * alphaFast    + FastEMA[d-1]    * (1.0 - alphaFast));
+            SlowEMA[d]    = (float)(RefClose[d] * alphaSlow    + SlowEMA[d-1]    * (1.0 - alphaSlow));
 
-            for (int i = mapFrom; i < sc.ArraySize; i++)
-            {
-                int refIdx = sc.GetNearestMatchForDateTimeIndex(refChartNumber, i);
+            double macd   = (double)FastEMA[d] - (double)SlowEMA[d];
+            SignalLine[d] = (float)(macd * alphaSignal + SignalLine[d-1] * (1.0 - alphaSignal));
 
-                if (refIdx < 0 || refIdx < MinBars)
-                    Predictor[i] = 0;
-                else
-                    Predictor[i] = RefMACDP[refIdx];
-            }
+            RefMACDP[d] = (d >= MinBars)
+                ? sc.RoundToTickSize((float)((SignalLine[d] - FastEMA[d] * 0.787 + SlowEMA[d] * 0.892) / denominator))
+                : 0;
         }
-        else if (refSize > 0 && refSize < MinBars)
+
+        // Petla mapowania: kazdy bar biezacego wykresu → najblizszy bar ref wykresu
+        // Efekt "schodkow" wynika automatycznie — ta sama wartosc D1 dla wielu barow H4
+        int mapFrom = sc.IsFullRecalculation ? 0 : sc.UpdateStartIndex;
+
+        for (int j = mapFrom; j < sc.ArraySize; j++)
         {
-            sc.AddMessageToLog("MACDP_MultiTF: za malo barow HTF — zwieksz zakres danych lub zmniejsz Min Bars.", 0);
-            for (int i = sc.UpdateStartIndex; i < sc.ArraySize; i++)
-                Predictor[i] = 0;
+            int refIdx = sc.GetNearestMatchForDateTimeIndex(refChartNum, j);
+
+            sc.Subgraph[i][j] = (refIdx >= MinBars) ? RefMACDP[refIdx] : 0;
         }
-        else if (refSize >= sc.ArraySize)
-        {
-            // HTF ma wiecej barow niz biezacy wykres — prawdopodobnie bledny wybor HTF
-            sc.AddMessageToLog("MACDP_MultiTF: ref chart ma wiecej barow niz biezacy wykres — sprawdz HTF.", 0);
-            for (int i = sc.UpdateStartIndex; i < sc.ArraySize; i++)
-                Predictor[i] = 0;
-        }
-        // refSize == 0: dane wciaz sie laduja — czekamy na auto-trigger z GetChartBaseData
+
+        // Dane gotowe — pokaz linie
+        sc.Subgraph[i].DrawStyle = DRAWSTYLE_LINE;
     }
 
-    // --- FINALNY ZATRZASK I AKTUALIZACJA UI (AutoLoop=0 — bez warunku na sc.Index) ---
-    sc.HideStudy  = !MasterState;
-    LastHideStudy = sc.HideStudy;
+    // --- AKTUALIZACJA UI: etykiety i stany przyciskow dla wszystkich 7 slotow ---
+    for (int i = 0; i < 7; i++)
+    {
+        int btn    = sc.Input[i].GetInt();
+        int active = sc.GetPersistentInt(10 + i);
 
-    sc.SetCustomStudyControlBarButtonEnable(Btn, MasterState);
-
-    const char* HTFNames[] = {"M20", "H1", "H4", "D1", "W1", "MON", "QTR"};
-    char btnLabel[12];
-    snprintf(btnLabel, sizeof(btnLabel), "MACD %s", HTFNames[HTFIdx]);
-    sc.SetCustomStudyControlBarButtonText(Btn, btnLabel);
-
-    Predictor.DrawStyle = (MasterState == 1) ? DRAWSTYLE_LINE : DRAWSTYLE_IGNORE;
+        sc.SetCustomStudyControlBarButtonEnable(btn, active);
+        sc.SetCustomStudyControlBarButtonText(btn, HTFBtnLabels[i]);
+    }
 }
