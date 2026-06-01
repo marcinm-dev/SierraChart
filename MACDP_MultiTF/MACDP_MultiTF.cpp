@@ -1,5 +1,4 @@
 #include "sierrachart.h"
-
 SCDLLName("MACDP_MultiTF2")
 
 SCSFExport scsf_MACDP_MultiTF2(SCStudyInterfaceRef sc)
@@ -35,6 +34,10 @@ SCSFExport scsf_MACDP_MultiTF2(SCStudyInterfaceRef sc)
         sc.Input[7].Name = "Min Bars HTF";         sc.Input[7].SetInt(30);
         sc.Input[8].Name = "Ukryj wykresy referencyjne (HideNewChart)";
         sc.Input[8].SetYesNo(1);   // domyslnie ukryte
+        sc.Input[9].Name = "Projekcja do konca baru HTF";  // ← ZMIANA
+        sc.Input[9].SetYesNo(1);   // domyslnie wlaczona
+
+        sc.NumberOfForwardColumns = 100;  // ← ZMIANA: rezerwuje 100 forward bars (~33h na M20)
 
         const char* SGNames[7] = {
             "MACDP Q1", "MACDP Monthly", "MACDP W1", "MACDP D1",
@@ -47,7 +50,7 @@ SCSFExport scsf_MACDP_MultiTF2(SCStudyInterfaceRef sc)
             sc.Subgraph[i].DrawStyle   = DRAWSTYLE_IGNORE;    // ukryty dopoki przycisk nie wcisniety
             sc.Subgraph[i].PrimaryColor = RGB(255, 165, 0);   // domyslny kolor — uzytkownik zmieni pozniej
             sc.Subgraph[i].LineWidth   = 1;
-            sc.Subgraph[i].GraphicalDisplacement = 1;
+            sc.Subgraph[i].GraphicalDisplacement = 0;  // ← ZMIANA: shift HTF realizowany ręcznie w danych (refIdx-1), nie przez SC
             sc.Subgraph[i].DisplayNameValueInDataLine    = 0;
             sc.Subgraph[i].DisplayNameValueInWindowsFlags = 1;
             sc.Subgraph[i].IncludeInSpreadsheet  = 0;         // Spreadsheet Guard
@@ -57,6 +60,10 @@ SCSFExport scsf_MACDP_MultiTF2(SCStudyInterfaceRef sc)
 
         return;
     }
+
+    // Wymuszamy NumberOfForwardColumns dla istniejacych instancji (SetDefaults nie nadpisuje zapisanych)  // ← ZMIANA
+    if (sc.NumberOfForwardColumns < 100)
+        sc.NumberOfForwardColumns = 100;
 
     // --- CLEANUP: zamknij wszystkie ref wykresy przy usuwaniu wskaznika z wykresu ---
     if (sc.LastCallToFunction)
@@ -89,6 +96,18 @@ SCSFExport scsf_MACDP_MultiTF2(SCStudyInterfaceRef sc)
         240 * 60,        // slot 4: H4
         60  * 60,        // slot 5: H1
         20  * 60         // slot 6: M20
+    };
+
+    // Przyblizone sekundy sesji tradingowej per 1 bar HTF (do forward projection)
+    // Daily: 1 sesja US = 6.5h = 23400s; tygodniowe/miesieczne/kwartalne = wielokrotnosc
+    static const int HTFApproxTradingSeconds[7] = {
+        63 * 23400,   // slot 0: Q1      (~63 sesje)
+        21 * 23400,   // slot 1: Monthly (~21 sesji)
+         5 * 23400,   // slot 2: W1      (~5 sesji)
+             23400,   // slot 3: D1      (1 sesja)
+         240 * 60,    // slot 4: H4
+          60 * 60,    // slot 5: H1
+          20 * 60     // slot 6: M20
     };
 
     static const char* HTFBtnLabels[7] = {
@@ -127,6 +146,8 @@ SCSFExport scsf_MACDP_MultiTF2(SCStudyInterfaceRef sc)
                 sc.CloseChart(refChartNum);
                 refChartNum = 0;
             }
+            for (int k = 0; k < sc.NumberOfForwardColumns; k++)  // ← ZMIANA: czysci forward positions
+                sc.Subgraph[i][sc.ArraySize + k] = 0;
             sc.Subgraph[i].DrawStyle = DRAWSTYLE_IGNORE;
         }
         break;   // tylko jeden przycisk pasuje na raz
@@ -230,9 +251,40 @@ SCSFExport scsf_MACDP_MultiTF2(SCStudyInterfaceRef sc)
 
         for (int j = mapFrom; j < sc.ArraySize; j++)
         {
-            int refIdx = sc.GetNearestMatchForDateTimeIndex(refChartNum, j);
+            int refIdx    = sc.GetNearestMatchForDateTimeIndex(refChartNum, j);
+            int displayIdx = refIdx - 1;  // ← ZMIANA: shift o 1 bar HTF (jak GraphicalDisplacement=1, ale w skali HTF)
 
-            sc.Subgraph[i][j] = (refIdx >= MinBars) ? RefMACDP[refIdx] : 0;
+            sc.Subgraph[i][j] = (displayIdx >= MinBars) ? RefMACDP[displayIdx] : 0;
+        }
+
+        // Forward projection: zapisz wartosc do forward columns  // ← ZMIANA
+        // ExtendedArrayElementsToGraph nie dziala — trzeba uzyc NumberOfForwardColumns
+        // i recznie zapisac wartosci do sc.Subgraph[i][sc.ArraySize + k]
+        {
+            int forwardBars = 0;
+            if (sc.Input[9].GetYesNo() && sc.SecondsPerBar > 0)
+            {
+                SCDateTime htfBarEndDT = sc.GetEndingDateTimeForBarIndexFromChart(refChartNum, refSize - 1);
+                SCDateTime currentDT   = sc.BaseDateTimeIn[sc.ArraySize - 1];
+                if (htfBarEndDT > currentDT)
+                {
+                    int barsElapsed = 0;
+                    for (int j = sc.ArraySize - 1; j >= 0 && barsElapsed < 2000; j--)
+                    {
+                        if (sc.GetNearestMatchForDateTimeIndex(refChartNum, j) == refSize - 1)
+                            barsElapsed++;
+                        else
+                            break;
+                    }
+                    int approxTotal = HTFApproxTradingSeconds[i] / sc.SecondsPerBar;
+                    forwardBars = min(sc.NumberOfForwardColumns, max(0, approxTotal - barsElapsed) + 2);
+                }
+            }
+            float projVal = sc.Subgraph[i][sc.ArraySize - 1];
+            for (int k = 0; k < forwardBars; k++)
+                sc.Subgraph[i][sc.ArraySize + k] = projVal;
+            if (forwardBars < sc.NumberOfForwardColumns)
+                sc.Subgraph[i][sc.ArraySize + forwardBars] = 0;  // przerwij linie po projekcji
         }
 
         // Dane gotowe — pokaz linie
@@ -244,6 +296,12 @@ SCSFExport scsf_MACDP_MultiTF2(SCStudyInterfaceRef sc)
     {
         int btn    = sc.Input[i].GetInt();
         int active = sc.GetPersistentInt(10 + i);
+
+        // ← ZMIANA: wymuszamy GraphicalDisplacement=0 w kodzie, nie tylko w SetDefaults.
+        // Powod: SetDefaults nie nadpisuje zapisanych ustawien istniejacego wskaznika.
+        // Bez tego wymuszenia stare ustawienie (=1) powodowalo podwojne przesuniecie
+        // razem z przesuniciem refIdx-1 w danych -> rozjazd wartosci o 2 bary HTF.
+        sc.Subgraph[i].GraphicalDisplacement = 0;
 
         sc.SetCustomStudyControlBarButtonEnable(btn, active);
         sc.SetCustomStudyControlBarButtonText(btn, HTFBtnLabels[i]);
