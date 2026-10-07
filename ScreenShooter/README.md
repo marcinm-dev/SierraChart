@@ -23,3 +23,14 @@ Versions are git tags: `screenshooter-v3`, `screenshooter-v6`, `screenshooter-v1
 - **V26**: Engine: retouch of price labels cut off at the top and bottom of the price axis, interval detection for M1, Q1 and Y1.
 - **V27**: Engine: instrument name lookup table and a deterministic header description.
 - **V28**: Engine: new order of the screenshot numbers in the sequence list.
+
+## Notes
+
+- This history was imported from the author's own notes after the work was done. Commit dates are the dates of the saved code snapshots (US Eastern time). Every version was run by the author in Sierra Chart.
+- Version numbers are the numbers of the author's work sessions ("Prompt N"), so there are gaps: sessions 1, 2, 4, 5, 7, 8, 9, 17, 18, 19 and 25 have no separate code snapshot. Their results are visible in the next saved version (the retouch of session 25 is inside V26).
+- Each commit holds all files as they were at that moment; a version changes only the file(s) saved at that time. `engine.py` appears in V6 and `note_shot_RESIDENT.py` in V21, although the study already starts the note window in V10: the note program existed earlier but no snapshot of it was saved before V21.
+- V3 and V6 are the first saved snapshots. V6 matches session 6 clearly. V3 (the first ACSIL snapshot, still without the note window and the RAM bridge) is the best match for session 3, but it could also come from session 4 or 5, because the ACSIL code did not change during those sessions.
+- V20 and V21 each contain two files saved in the same minute.
+- The engine snapshots V24, V26 and V27 carried one and the same date in the notes. They are dated 26 May 2026, one hour apart, in the order of the sessions.
+- V28 is the `engine.py` file as it was saved on 7 October 2026: it differs from V27 only in the order of the screenshot numbers in the `SEQUENCES` list.
+- The code is copied as it was saved, including Polish comments. The default paths in the study inputs (Python location, `TN_Engine` folder, screenshot folder) are the author's own and have to be changed to your own. The logo image used by the engine is not part of this repository.
