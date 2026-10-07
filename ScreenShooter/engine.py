@@ -56,7 +56,7 @@ CONTINUOUS_CODES = sorted(
 
 # --- SZTYWNA MAPA SEKWENCJI (Pancerny Skaner V17) ---
 SEQUENCES = [
-    ["12", "11", "10", "9", "8", "7", "6", "5", "2", "3", "4", "2A", "3A", "4A", "0", "01", "1"]
+    ["12", "11", "10", "8", "6", "5", "7", "9", "4", "3", "2", "4A", "3A", "2A", "0", "01", "1"]
 ]
 # Automatyczne generowanie sekwencji od 2 do 14 (np. 24, 23, 22, 21, 20) # ← ZMIANA
 for i in range(2, 15):
