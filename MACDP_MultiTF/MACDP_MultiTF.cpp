@@ -48,6 +48,33 @@ static void ShowPredictorWarning(SCStudyInterfaceRef sc, bool Show)
         Line = Tool.LineNumber;
 }
 
+// DIAG (temporary): one log line with the studies that exist on a reference chart, found by trying the study IDs 1-60
+// (listing by index returned nothing on a reference chart, 2026-11-30 log). A new chart loads a template that may already
+// contain MACDPredictor, so this shows how many studies are named like the predictor. Tag says when the line was written.
+static void LogRefChartStudies(SCStudyInterfaceRef sc, const char* Tag, int Slot, int RefChartNum, int LookupID)
+{
+    SCString List;
+    int Found = 0;
+    int NamedLikePredictor = 0;
+    for (int StudyID = 1; StudyID <= 60; StudyID++)
+    {
+        SCString StudyName = sc.GetStudyNameFromChart(RefChartNum, StudyID);
+        if (StudyName.GetLength() == 0)
+            continue;
+
+        Found++;
+        if (strstr(StudyName.GetChars(), "DiNapoli MACD Predictor") != NULL)
+            NamedLikePredictor++;
+        if (Found <= 20)   // a limit in case an unknown ID returns a name too
+            List.AppendFormat(" [%d '%s']", StudyID, StudyName.GetChars());
+    }
+
+    SCString Msg;
+    Msg.Format("MACDP DIAG studies %s slot %d: ref chart %d, lookup ID by name %d, IDs 1-60 with a name %d, named like the predictor %d:%s",
+        Tag, Slot, RefChartNum, LookupID, Found, NamedLikePredictor, List.GetChars());
+    sc.AddMessageToLog(Msg, 0);
+}
+
 SCSFExport scsf_MACDP_MultiTF2(SCStudyInterfaceRef sc)
 {
     // Sloty HTF: 0=Q1, 1=Monthly, 2=W1, 3=D1, 4=H4, 5=H1, 6=M20
@@ -56,6 +83,8 @@ SCSFExport scsf_MACDP_MultiTF2(SCStudyInterfaceRef sc)
     // and this study reads its subgraph 0 (indexed by reference bar). The subgraph arrays (Arrays) are not used.
     // PersistentInt(0..6)    = refChartNumber per slot
     // PersistentInt(10..16)  = active state per slot (1=wlaczony, 0=wylaczony)
+    // PersistentInt(20..26)  = reference chart number of the last MACDPredictor add per slot (0 = none)
+    // PersistentSCDateTime(20..26) = time of that add (a second add is held back for 5 s)
     // PersistentInt(50)      = number of the warning text drawing (predictor missing)
 
     if (sc.SetDefaults)
@@ -124,6 +153,7 @@ SCSFExport scsf_MACDP_MultiTF2(SCStudyInterfaceRef sc)
                 sc.CloseChart(refNum);
                 refNum = 0;
             }
+            sc.GetPersistentInt(20 + i) = 0;
         }
         ShowPredictorWarning(sc, false);
         return;
@@ -204,6 +234,7 @@ SCSFExport scsf_MACDP_MultiTF2(SCStudyInterfaceRef sc)
                 sc.CloseChart(refChartNum);
                 refChartNum = 0;
             }
+            sc.GetPersistentInt(20 + i) = 0;   // forget the predictor add of the closed reference chart
             for (int k = 0; k < sc.NumberOfForwardColumns; k++)  // ← ZMIANA: czysci forward positions
                 sc.Subgraph[i][sc.ArraySize + k] = 0;
             sc.Subgraph[i].DrawStyle = DRAWSTYLE_IGNORE;
@@ -222,6 +253,12 @@ SCSFExport scsf_MACDP_MultiTF2(SCStudyInterfaceRef sc)
 
             s_ACSOpenChartParameters params;
             params.PriorChartNumber = refChartNum;             // reuse jesli juz otwarty
+            // --- Never reuse a chart that the user opened himself ---
+            // Without this flag, Sierra may hand back an already open chart with the same symbol and interval (a chart the user
+            // works on, with his drawings), and switching the button OFF would then close it. A chart opened by this study
+            // (refChartNum != 0) is found through PriorChartNumber; only the first open of a slot forces a brand new chart.
+            if (refChartNum == 0)
+                params.AlwaysOpenNewChart = 1;
             // --- Match the data symbol and the continuous futures option of this chart ---
             // Without the option the reference chart is a single-contract chart with a short history.
             params.Symbol   = sc.Symbol;
@@ -333,27 +370,9 @@ SCSFExport scsf_MACDP_MultiTF2(SCStudyInterfaceRef sc)
                 }
             }
 
-            // --- MACDPredictor on the reference chart: this study reads the predictor values from it ---
-            // Added the same way as the helper above (the return value is a success flag, the ID is looked up by name).
-            // It is closed together with the reference chart. Its file and function name, its GraphName and its subgraph 0
-            // (the predictor, one value per bar) are what this study depends on.
-            if (refChartNum != 0)
-            {
-                int predID = sc.GetStudyIDByName(refChartNum, "DiNapoli MACD Predictor", 0);
-                if (predID == 0)
-                {
-                    n_ACSIL::s_AddStudy AddPred;
-                    AddPred.ChartNumber = refChartNum;
-                    AddPred.StudyID = 0;
-                    AddPred.CustomStudyFileAndFunctionName = "MACDPredictor.scsf_DiNapoliMACDP";
-                    int AddPredResult = sc.AddStudyToChart(AddPred);
-                    predID = sc.GetStudyIDByName(refChartNum, "DiNapoli MACD Predictor", 0);
-
-                    SCString AddPredMsg;
-                    AddPredMsg.Format("MACDP DIAG slot %d: ref chart %d, AddStudyToChart(MACDPredictor) returned %d, predictor ID by name %d", i, refChartNum, AddPredResult, predID);
-                    sc.AddMessageToLog(AddPredMsg, 0);
-                }
-            }
+            // The MACDPredictor study is NOT added here: a new reference chart loads a template that may already contain it,
+            // and right after the chart is opened the lookup by name still returns 0 (2026-11-30 log), so adding it here
+            // made a duplicate. It is looked up and, only when missing, added in the slot loop below, after the chart has data.
         }
     }
 
@@ -426,6 +445,56 @@ SCSFExport scsf_MACDP_MultiTF2(SCStudyInterfaceRef sc)
         // it may not be found or filled yet: the slot is then skipped (the next call tries again) and the warning text
         // is shown when this lasts (see after the loop).
         int predID = sc.GetStudyIDByName(refChartNum, "DiNapoli MACD Predictor", 0);
+        bool predAddInProgress = false;   // the study was just added (or an add is waiting to become findable): not an error yet
+
+        // DIAG (temporary): once per full recalculation, which studies the reference chart holds (a template may have put MACDPredictor there)
+        if (sc.IsFullRecalculation)
+            LogRefChartStudies(sc, "slot loop", i, refChartNum, predID);
+
+        // --- Check first, add only when the study is not on the reference chart ---
+        // This point is reached only when the reference chart has data and passed the guards above, so the template of a new chart
+        // is already applied (right after the chart is opened the lookup returns 0 although the template has the study).
+        // After an add the study is not found for a short time (about 0.3 s in the log), so a second add is held back for 5 s.
+        if (predID == 0)
+        {
+            int& predAddedOnChart = sc.GetPersistentInt(20 + i);              // reference chart number of the last add
+            SCDateTime& predAddedAt = sc.GetPersistentSCDateTime(20 + i);     // time of the last add
+            double secondsSinceAdd = (sc.CurrentSystemDateTime.GetAsDouble() - predAddedAt.GetAsDouble()) * 86400.0;
+
+            if (predAddedOnChart == refChartNum && secondsSinceAdd < 5.0)
+            {
+                predAddInProgress = true;
+                if (sc.IsFullRecalculation)   // DIAG (temporary)
+                {
+                    SCString SkipMsg;
+                    SkipMsg.Format("MACDP DIAG predictor slot %d: ref chart %d, not found by name, add skipped: the last add was %.0f ms ago",
+                        i, refChartNum, secondsSinceAdd * 1000.0);
+                    sc.AddMessageToLog(SkipMsg, 0);
+                }
+            }
+            else
+            {
+                // A repeated add (the earlier add never became findable) counts as an error, the first one does not
+                bool isRetry = (predAddedOnChart == refChartNum);
+
+                n_ACSIL::s_AddStudy AddPred;
+                AddPred.ChartNumber = refChartNum;
+                AddPred.StudyID = 0;
+                AddPred.CustomStudyFileAndFunctionName = "MACDPredictor.scsf_DiNapoliMACDP";
+                int AddPredResult = sc.AddStudyToChart(AddPred);   // the return value is a success flag, not the ID
+                predAddedOnChart = refChartNum;
+                predAddedAt = sc.CurrentSystemDateTime;
+                predID = sc.GetStudyIDByName(refChartNum, "DiNapoli MACD Predictor", 0);
+                predAddInProgress = !isRetry;
+
+                SCString AddPredMsg;   // DIAG (temporary)
+                AddPredMsg.Format("MACDP DIAG predictor slot %d: ref chart %d, ref bars %d, full recalc %d, not found by name -> AddStudyToChart returned %d, retry %d, ID by name now %d",
+                    i, refChartNum, refSize, sc.IsFullRecalculation ? 1 : 0, AddPredResult, isRetry ? 1 : 0, predID);
+                sc.AddMessageToLog(AddPredMsg, 0);
+                LogRefChartStudies(sc, "after add", i, refChartNum, predID);   // DIAG (temporary)
+            }
+        }
+
         SCFloatArray PredArr;
         if (predID > 0)
             sc.GetStudyArrayFromChartUsingID(refChartNum, predID, 0, PredArr);
@@ -434,7 +503,8 @@ SCSFExport scsf_MACDP_MultiTF2(SCStudyInterfaceRef sc)
         bool predReady = (predID > 0 && predSize >= refSize && (refSize <= 26 || PredArr[refSize - 2] != 0.0f));
         if (!predReady)
         {
-            anyPredictorMissing = true;
+            if (!predAddInProgress)
+                anyPredictorMissing = true;
             continue;
         }
 
