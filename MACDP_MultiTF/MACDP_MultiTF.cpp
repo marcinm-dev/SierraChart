@@ -1,4 +1,5 @@
 #include "sierrachart.h"
+
 SCDLLName("MACDP_MultiTF2")
 
 SCSFExport scsf_MACDP_MultiTF2(SCStudyInterfaceRef sc)
@@ -26,8 +27,8 @@ SCSFExport scsf_MACDP_MultiTF2(SCStudyInterfaceRef sc)
         // 7 inputow na numery przyciskow (Q1→M20, numeracja od 6)
         sc.Input[0].Name = "Przycisk Quarterly";   sc.Input[0].SetInt(6);
         sc.Input[1].Name = "Przycisk Monthly";     sc.Input[1].SetInt(7);
-        sc.Input[2].Name = "Przycisk W1";          sc.Input[2].SetInt(8);
-        sc.Input[3].Name = "Przycisk D1";          sc.Input[3].SetInt(9);
+        sc.Input[2].Name = "Przycisk Weekly";      sc.Input[2].SetInt(8);
+        sc.Input[3].Name = "Przycisk Daily";       sc.Input[3].SetInt(9);
         sc.Input[4].Name = "Przycisk H4";          sc.Input[4].SetInt(10);
         sc.Input[5].Name = "Przycisk H1";          sc.Input[5].SetInt(11);
         sc.Input[6].Name = "Przycisk M20";         sc.Input[6].SetInt(12);
@@ -111,7 +112,7 @@ SCSFExport scsf_MACDP_MultiTF2(SCStudyInterfaceRef sc)
     };
 
     static const char* HTFBtnLabels[7] = {
-        "MACD Q1", "MACD MO", "MACD W1", "MACD D1", "MACD H4", "MACD H1", "MACD M20"
+        "MACD Q1", "MACD M1", "MACD W1", "MACD D1", "MACD H4", "MACD H1", "MACD M20"
     };
 
     // Hardkodowane stale DiNapolego (replica TradeNavigatora)
@@ -174,6 +175,16 @@ SCSFExport scsf_MACDP_MultiTF2(SCStudyInterfaceRef sc)
                 params.ChartDataType         = INTRADAY_DATA;
                 params.IntradayBarPeriodType  = IBPT_DAYS_MINS_SECS;
                 params.IntradayBarPeriodLength = HTFBarSeconds[i];
+
+                // --- Copy the session settings of this chart to the reference chart (intraday slots only) ---
+                n_ACSIL::s_ChartSessionTimes curSession;
+                sc.GetSessionTimesFromChart(sc.ChartNumber, curSession);
+                params.SessionStartTime        = curSession.StartTime;
+                params.SessionEndTime          = curSession.EndTime;
+                params.EveningSessionStartTime = curSession.EveningStartTime;
+                params.EveningSessionEndTime   = curSession.EveningEndTime;
+                params.UseEveningSession       = curSession.UseEveningSessionTimes;
+                params.LoadWeekendData         = curSession.LoadWeekendDataSetting;
             }
             else
             {
@@ -182,6 +193,20 @@ SCSFExport scsf_MACDP_MultiTF2(SCStudyInterfaceRef sc)
             }
 
             refChartNum = sc.OpenChartOrGetChartReference(params);
+
+            // --- Match the reference chart's time zone to this chart's (bars are mapped by date-time) ---
+            // Called only when the zones differ, so it cannot loop on repeated full recalculations.
+            if (refChartNum != 0)
+            {
+                SCString curTimeZone = sc.GetChartTimeZone(sc.ChartNumber);
+                SCString refTimeZone = sc.GetChartTimeZone(refChartNum);
+                if (curTimeZone.CompareNoCase(refTimeZone) != 0)
+                {
+                    TimeZonesEnum wantedZone = GetTimeZoneFromPosixString(curTimeZone.GetChars());
+                    if (wantedZone != TIMEZONE_NOT_SPECIFIED && wantedZone != TIMEZONE_CUSTOM)
+                        sc.SetChartTimeZone(refChartNum, wantedZone);
+                }
+            }
         }
     }
 
