@@ -32,11 +32,13 @@ SCSFExport scsf_MACDP_MultiTF2(SCStudyInterfaceRef sc)
         sc.Input[4].Name = "Przycisk H4";          sc.Input[4].SetInt(10);
         sc.Input[5].Name = "Przycisk H1";          sc.Input[5].SetInt(11);
         sc.Input[6].Name = "Przycisk M20";         sc.Input[6].SetInt(12);
-        sc.Input[7].Name = "Min Bars HTF";         sc.Input[7].SetInt(30);
+        sc.Input[7].Name = "Min Bars HTF";         sc.Input[7].SetInt(100);
         sc.Input[8].Name = "Ukryj wykresy referencyjne (HideNewChart)";
         sc.Input[8].SetYesNo(1);   // domyslnie ukryte
         sc.Input[9].Name = "Projekcja do konca baru HTF";  // ← ZMIANA
         sc.Input[9].SetYesNo(1);   // domyslnie wlaczona
+        sc.Input[10].Name = "Zakres referencji przez wskaznik pomocniczy (H4/H1/M20)";
+        sc.Input[10].SetYesNo(1);  // stage 1 test: yes = the helper study sets the date range of the reference chart
 
         sc.NumberOfForwardColumns = 100;  // ← ZMIANA: rezerwuje 100 forward bars (~33h na M20)
 
@@ -121,6 +123,13 @@ SCSFExport scsf_MACDP_MultiTF2(SCStudyInterfaceRef sc)
     static const double alphaSignal = 0.199;
     static const double denominator = 0.105;
 
+    // Days of data on an intraday reference chart, counted back from the last bar of this chart (Sierra default is 50).
+    static const int RefDays = 50;
+
+    // Days of data kept after the last bar of this chart (Date Range To counts trading days: the evening session
+    // of a calendar day belongs to the next trading day, and after a Friday comes a weekend).
+    static const int RefForwardDays = 3;
+
     int MinBars = sc.Input[7].GetInt();
 
     // --- WYKRYWANIE ZDARZENIA PRZYCISKU ---
@@ -165,7 +174,10 @@ SCSFExport scsf_MACDP_MultiTF2(SCStudyInterfaceRef sc)
 
             s_ACSOpenChartParameters params;
             params.PriorChartNumber = refChartNum;             // reuse jesli juz otwarty
-            params.Symbol   = sc.GetRealTimeSymbol();
+            // --- Match the data symbol and the continuous futures option of this chart ---
+            // Without the option the reference chart is a single-contract chart with a short history.
+            params.Symbol   = sc.Symbol;
+            params.ContinuousFuturesContractOption = sc.ContinuousFuturesContractOption;
             params.DaysToLoad = 0;
             params.HideNewChart = sc.Input[8].GetYesNo();
             params.UpdatePriorChartNumberParametersToMatch = 1;
@@ -185,6 +197,10 @@ SCSFExport scsf_MACDP_MultiTF2(SCStudyInterfaceRef sc)
                 params.EveningSessionEndTime   = curSession.EveningEndTime;
                 params.UseEveningSession       = curSession.UseEveningSessionTimes;
                 params.LoadWeekendData         = curSession.LoadWeekendDataSetting;
+
+                // --- Days to load: a fixed number of days (RefDays), independent of the span of this chart ---
+                // The line is drawn from reference bar Min Bars on, so the span of this chart does not matter.
+                params.DaysToLoad = RefDays;
             }
             else
             {
@@ -205,6 +221,55 @@ SCSFExport scsf_MACDP_MultiTF2(SCStudyInterfaceRef sc)
                     TimeZonesEnum wantedZone = GetTimeZoneFromPosixString(curTimeZone.GetChars());
                     if (wantedZone != TIMEZONE_NOT_SPECIFIED && wantedZone != TIMEZONE_CUSTOM)
                         sc.SetChartTimeZone(refChartNum, wantedZone);
+                }
+            }
+
+            // --- Helper study on the reference chart: it sets the date range of that chart (intraday slots) ---
+            // From = trading day of the last bar of this chart minus RefDays. To = that trading day plus RefForwardDays
+            // when that is before today (a view in the past or a replay), else 0 = latest data.
+            // The values are written only when they differ, so repeated full recalculations cannot reload the chart in a loop.
+            if (refChartNum != 0 && HTFIsIntraday[i] && sc.Input[10].GetYesNo() && sc.ArraySize > 0)
+            {
+                int workerID = sc.GetStudyIDByName(refChartNum, "MACDP Ref Range", 0);
+                if (workerID == 0)
+                {
+                    n_ACSIL::s_AddStudy AddStudy;
+                    AddStudy.ChartNumber = refChartNum;
+                    AddStudy.StudyID = 0;
+                    AddStudy.CustomStudyFileAndFunctionName = "MACDP_MultiTF.scsf_MACDP_RefRange";
+                    // The return value is a success flag, not the study ID (the log showed 1 while the real IDs were 2 and 25),
+                    // so the ID is looked up by name. A study just added may not be found yet: the next full recalculation
+                    // (tagged when the reference chart finishes loading) finds it.
+                    int AddResult = sc.AddStudyToChart(AddStudy);
+                    workerID = sc.GetStudyIDByName(refChartNum, "MACDP Ref Range", 0);
+
+                    SCString AddMsg;
+                    AddMsg.Format("MACDP DIAG slot %d: ref chart %d, AddStudyToChart returned %d, worker ID by name %d", i, refChartNum, AddResult, workerID);
+                    sc.AddMessageToLog(AddMsg, 0);
+                }
+
+                if (workerID > 0)
+                {
+                    int lastDay = sc.GetTradingDayDateForChartNumber(sc.ChartNumber, sc.BaseDateTimeIn[sc.ArraySize - 1]);
+                    int refFromDate = lastDay - RefDays;
+                    int refToDate = (lastDay + RefForwardDays < sc.CurrentSystemDateTime.GetDate()) ? lastDay + RefForwardDays : 0;
+
+                    int curUse = 0, curFrom = 0, curTo = 0;
+                    sc.GetChartStudyInputInt(refChartNum, workerID, 0, curUse);
+                    sc.GetChartStudyInputInt(refChartNum, workerID, 1, curFrom);
+                    sc.GetChartStudyInputInt(refChartNum, workerID, 2, curTo);
+
+                    if (curUse != 1 || curFrom != refFromDate || curTo != refToDate)
+                    {
+                        int r0 = sc.SetChartStudyInputInt(refChartNum, workerID, 0, 1);
+                        int r1 = sc.SetChartStudyInputInt(refChartNum, workerID, 1, refFromDate);
+                        int r2 = sc.SetChartStudyInputInt(refChartNum, workerID, 2, refToDate);
+
+                        SCString SetMsg;
+                        SetMsg.Format("MACDP DIAG slot %d: worker %d inputs set from %d to %d (was %d/%d/%d, results %d/%d/%d)",
+                            i, workerID, refFromDate, refToDate, curUse, curFrom, curTo, r0, r1, r2);
+                        sc.AddMessageToLog(SetMsg, 0);
+                    }
                 }
             }
         }
@@ -232,10 +297,25 @@ SCSFExport scsf_MACDP_MultiTF2(SCStudyInterfaceRef sc)
             continue;
         }
 
+        // Intraday slot: the reference bar must be longer than the bar of this chart.
+        if (HTFIsIntraday[i] && sc.SecondsPerBar > 0 && HTFBarSeconds[i] <= sc.SecondsPerBar)
+        {
+            sc.AddMessageToLog("MACDP_MultiTF2: interwal HTF nie jest wiekszy niz interwal biezacego wykresu - sprawdz dobor HTF.", 0);
+            continue;
+        }
+
+        // More reference bars than bars on this chart is wrong only when the reference chart does not start
+        // earlier; one that starts earlier just covers a longer span (date range moved into the past).
         if (refSize >= sc.ArraySize)
         {
-            sc.AddMessageToLog("MACDP_MultiTF2: ref chart ma wiecej barow niz biezacy — sprawdz dobor HTF.", 0);
-            continue;
+            SCDateTimeArray RefTimes;
+            sc.GetChartDateTimeArray(refChartNum, RefTimes);
+            bool refStartsEarlier = (RefTimes.GetArraySize() > 0 && sc.ArraySize > 0 && RefTimes[0] < sc.BaseDateTimeIn[0]);
+            if (!refStartsEarlier)
+            {
+                sc.AddMessageToLog("MACDP_MultiTF2: ref chart ma wiecej barow niz biezacy — sprawdz dobor HTF.", 0);
+                continue;
+            }
         }
 
         // Storage EMA w Arrays biezacego subgrafu (indeksowane po barach ref wykresu)
@@ -331,4 +411,108 @@ SCSFExport scsf_MACDP_MultiTF2(SCStudyInterfaceRef sc)
         sc.SetCustomStudyControlBarButtonEnable(btn, active);
         sc.SetCustomStudyControlBarButtonText(btn, HTFBtnLabels[i]);
     }
+}
+
+// Helper study, added by scsf_MACDP_MultiTF2 to its hidden reference charts (intraday slots).
+// It sets the date range of the chart it sits on from three inputs that the manager writes
+// (the API cannot set the range of another chart). Idle while input 0 is 0.
+SCSFExport scsf_MACDP_RefRange(SCStudyInterfaceRef sc)
+{
+    SCInputRef Input_UseRange = sc.Input[0];
+    SCInputRef Input_FromDate = sc.Input[1];
+    SCInputRef Input_ToDate   = sc.Input[2];
+
+    if (sc.SetDefaults)
+    {
+        sc.GraphName = "MACDP Ref Range";
+        sc.StudyDescription = "Helper of MACDP Multi-TF: sets the date range of the reference chart it is added to.";
+        sc.AutoLoop = 0;
+        sc.UpdateAlways = 1;       // polls the inputs: the call after SetChartStudyInputInt from the manager is not guaranteed
+        sc.GraphRegion = 0;
+
+        sc.DisplayStudyName = 0;
+        sc.DisplayStudyInputValues = 0;
+
+        Input_UseRange.Name = "Use date range (0 = leave the chart alone)";
+        Input_UseRange.SetInt(0);
+        Input_FromDate.Name = "Date from (date number)";
+        Input_FromDate.SetInt(0);
+        Input_ToDate.Name = "Date to (date number, 0 = latest)";
+        Input_ToDate.SetInt(0);
+
+        return;
+    }
+
+    if (sc.LastCallToFunction)
+        return;
+
+    // SetDefaults does not overwrite the saved settings of an existing instance, so the polling is also forced here.
+    sc.UpdateAlways = 1;
+
+    // DIAG (temporary): log what this study sees, whenever one of the values changes
+    {
+        int Seen[6] = { Input_UseRange.GetInt(), Input_FromDate.GetInt(), Input_ToDate.GetInt(),
+            sc.LoadChartDataByDateRange, sc.ChartDataStartDate, sc.ChartDataEndDate };
+        int& DiagInit = sc.GetPersistentInt(7);
+        bool DiagChanged = (DiagInit == 0);
+        for (int k = 0; k < 6; k++)
+        {
+            if (sc.GetPersistentInt(1 + k) != Seen[k])
+            {
+                DiagChanged = true;
+                sc.GetPersistentInt(1 + k) = Seen[k];
+            }
+        }
+        DiagInit = 1;
+
+        if (DiagChanged)
+        {
+            SCString DiagMsg;
+            DiagMsg.Format("MACDP RefRange DIAG chart %d: call, inputs use %d from %d to %d, chart mode %d from %d to %d, full recalc %d, bars %d",
+                sc.ChartNumber, Seen[0], Seen[1], Seen[2], Seen[3], Seen[4], Seen[5], sc.IsFullRecalculation, sc.ArraySize);
+            sc.AddMessageToLog(DiagMsg, 0);
+        }
+    }
+
+    if (Input_UseRange.GetInt() == 0)
+        return;
+
+    int WantedFrom = Input_FromDate.GetInt();
+    int WantedTo   = Input_ToDate.GetInt();
+    int& Reasserts = sc.GetPersistentInt(0);
+
+    bool InEffect = (sc.LoadChartDataByDateRange == 1 && sc.ChartDataStartDate == WantedFrom && sc.ChartDataEndDate == WantedTo);
+
+    if (InEffect)
+    {
+        if (sc.IsFullRecalculation && sc.ArraySize > 0)
+        {
+            SCString InEffectMsg;
+            InEffectMsg.Format("MACDP RefRange chart %d: range in effect, bars %d, first %s, last %s", sc.ChartNumber, sc.ArraySize,
+                sc.DateTimeToString(sc.BaseDateTimeIn[0], FLAG_DT_COMPLETE_DATETIME).GetChars(),
+                sc.DateTimeToString(sc.BaseDateTimeIn[sc.ArraySize - 1], FLAG_DT_COMPLETE_DATETIME).GetChars());
+            sc.AddMessageToLog(InEffectMsg, 0);
+        }
+        Reasserts = 0;
+        return;
+    }
+
+    // The change takes effect after this function returns (the chart reloads). A reload may bring back
+    // the old range, so at most 3 attempts in a row to avoid a reload loop.
+    if (Reasserts >= 3)
+        return;
+    Reasserts++;
+
+    int OldMode = sc.LoadChartDataByDateRange;
+    int OldFrom = sc.ChartDataStartDate;
+    int OldTo   = sc.ChartDataEndDate;
+
+    sc.LoadChartDataByDateRange = 1;
+    sc.ChartDataStartDate = WantedFrom;
+    sc.ChartDataEndDate   = WantedTo;
+
+    SCString SetMsg;
+    SetMsg.Format("MACDP RefRange chart %d: range requested from %d to %d (attempt %d, was mode %d from %d to %d)", sc.ChartNumber,
+        WantedFrom, WantedTo, Reasserts, OldMode, OldFrom, OldTo);
+    sc.AddMessageToLog(SetMsg, 0);
 }
