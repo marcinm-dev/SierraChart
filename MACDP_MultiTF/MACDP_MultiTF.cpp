@@ -2,16 +2,61 @@
 
 SCDLLName("MACDP_MultiTF2")
 
+// A red text in the middle of the chart (same look as in D1BarReplay): the MACDPredictor study is missing on a reference chart
+// or has not filled its array. The drawing number is kept in persistent 50. Show = false removes the text.
+static void ShowPredictorWarning(SCStudyInterfaceRef sc, bool Show)
+{
+    int& Line = sc.GetPersistentInt(50);
+
+    // The drawing may have vanished (chart reload): then the number is stale
+    if (Line != 0 && sc.ChartDrawingExists(sc.ChartNumber, Line) == 0)
+        Line = 0;
+
+    if (!Show)
+    {
+        if (Line != 0)
+        {
+            sc.DeleteACSChartDrawing(sc.ChartNumber, TOOL_DELETE_CHARTDRAWING, Line);
+            Line = 0;
+        }
+        return;
+    }
+
+    s_UseTool Tool;
+    Tool.ChartNumber = sc.ChartNumber;
+    Tool.DrawingType = DRAWING_TEXT;
+    Tool.Region = sc.GraphRegion;
+    Tool.AddMethod = UTAM_ADD_OR_ADJUST;
+    Tool.BeginDateTime = 75;                    // horizontal position: scale 0-150, 75 = center
+    Tool.BeginValue = 50.0f;                    // vertical position: 50% of the height (center)
+    Tool.UseRelativeVerticalValues = 1;
+    Tool.TextAlignment = DT_CENTER | DT_VCENTER;
+    Tool.Color = RGB(255, 255, 255);
+    Tool.FontBackColor = RGB(200, 0, 0);
+    Tool.TransparentLabelBackground = 0;
+    Tool.FontBold = 1;
+    Tool.FontSize = 16;
+    Tool.FontFace = sc.GetChartTextFontFaceName();
+    Tool.Text = "MACDP Multi-TF - brak wskaznika MACDPredictor na wykresie referencyjnym albo jest niegotowy.\n"
+                "Sprawdz, czy MACDPredictor_64.dll jest zbudowany. Linia HTF nie jest rysowana";
+    Tool.DrawUnderneathMainGraph = 0;
+
+    if (Line != 0)
+        Tool.LineNumber = Line;
+
+    if (sc.UseTool(Tool) > 0)
+        Line = Tool.LineNumber;
+}
+
 SCSFExport scsf_MACDP_MultiTF2(SCStudyInterfaceRef sc)
 {
     // Sloty HTF: 0=Q1, 1=Monthly, 2=W1, 3=D1, 4=H4, 5=H1, 6=M20
     // Subgraph[i]            = linia Predictor dla slotu i (widoczna na biezacym wykresie)
-    // Subgraph[i].Arrays[0]  = FastEMA    (storage per-ref-bar)
-    // Subgraph[i].Arrays[1]  = SlowEMA    (storage per-ref-bar)
-    // Subgraph[i].Arrays[2]  = SignalLine (storage per-ref-bar)
-    // Subgraph[i].Arrays[3]  = RefMACDP   (gotowa wartosc MACDP per ref bar)
+    // The predictor values are NOT calculated here: each reference chart gets the MACDPredictor study (added by this study),
+    // and this study reads its subgraph 0 (indexed by reference bar). The subgraph arrays (Arrays) are not used.
     // PersistentInt(0..6)    = refChartNumber per slot
     // PersistentInt(10..16)  = active state per slot (1=wlaczony, 0=wylaczony)
+    // PersistentInt(50)      = number of the warning text drawing (predictor missing)
 
     if (sc.SetDefaults)
     {
@@ -80,6 +125,7 @@ SCSFExport scsf_MACDP_MultiTF2(SCStudyInterfaceRef sc)
                 refNum = 0;
             }
         }
+        ShowPredictorWarning(sc, false);
         return;
     }
 
@@ -116,12 +162,6 @@ SCSFExport scsf_MACDP_MultiTF2(SCStudyInterfaceRef sc)
     static const char* HTFBtnLabels[7] = {
         "MACD Q1", "MACD M1", "MACD W1", "MACD D1", "MACD H4", "MACD H1", "MACD M20"
     };
-
-    // Hardkodowane stale DiNapolego (replica TradeNavigatora)
-    static const double alphaFast   = 0.213;
-    static const double alphaSlow   = 0.108;
-    static const double alphaSignal = 0.199;
-    static const double denominator = 0.105;
 
     // Days of data on an intraday reference chart, counted back from the last bar of this chart (Sierra default is 50).
     static const int RefDays = 50;
@@ -292,10 +332,33 @@ SCSFExport scsf_MACDP_MultiTF2(SCStudyInterfaceRef sc)
                     }
                 }
             }
+
+            // --- MACDPredictor on the reference chart: this study reads the predictor values from it ---
+            // Added the same way as the helper above (the return value is a success flag, the ID is looked up by name).
+            // It is closed together with the reference chart. Its file and function name, its GraphName and its subgraph 0
+            // (the predictor, one value per bar) are what this study depends on.
+            if (refChartNum != 0)
+            {
+                int predID = sc.GetStudyIDByName(refChartNum, "DiNapoli MACD Predictor", 0);
+                if (predID == 0)
+                {
+                    n_ACSIL::s_AddStudy AddPred;
+                    AddPred.ChartNumber = refChartNum;
+                    AddPred.StudyID = 0;
+                    AddPred.CustomStudyFileAndFunctionName = "MACDPredictor.scsf_DiNapoliMACDP";
+                    int AddPredResult = sc.AddStudyToChart(AddPred);
+                    predID = sc.GetStudyIDByName(refChartNum, "DiNapoli MACD Predictor", 0);
+
+                    SCString AddPredMsg;
+                    AddPredMsg.Format("MACDP DIAG slot %d: ref chart %d, AddStudyToChart(MACDPredictor) returned %d, predictor ID by name %d", i, refChartNum, AddPredResult, predID);
+                    sc.AddMessageToLog(AddPredMsg, 0);
+                }
+            }
         }
     }
 
-    // --- OBLICZENIA I MAPOWANIE DLA KAZDEGO AKTYWNEGO SLOTA ---
+    // --- MAPOWANIE DLA KAZDEGO AKTYWNEGO SLOTA (wartosci predyktora czyta z MACDPredictora na wykresie ref) ---
+    bool anyPredictorMissing = false;   // set when a slot has no usable MACDPredictor array on its reference chart
     for (int i = 0; i < 7; i++)
     {
         int& active      = sc.GetPersistentInt(10 + i);
@@ -358,36 +421,21 @@ SCSFExport scsf_MACDP_MultiTF2(SCStudyInterfaceRef sc)
             }
         }
 
-        // Storage EMA w Arrays biezacego subgrafu (indeksowane po barach ref wykresu)
-        SCFloatArrayRef FastEMA    = sc.Subgraph[i].Arrays[0];
-        SCFloatArrayRef SlowEMA    = sc.Subgraph[i].Arrays[1];
-        SCFloatArrayRef SignalLine = sc.Subgraph[i].Arrays[2];
-        SCFloatArrayRef RefMACDP   = sc.Subgraph[i].Arrays[3];
-
-        // Petla EMA na barach ref wykresu
-        // Pelny recalc: od 0 | Przyrostowy: tylko ostatnie 2 bary ref (live bar + poprzedni)
-        int calcFrom = sc.IsFullRecalculation ? 0 : max(0, refSize - 2);
-
-        for (int d = calcFrom; d < refSize; d++)
+        // --- Predictor values: the MACDPredictor study on the reference chart (subgraph 0, one value per reference bar) ---
+        // The array has the size of the reference chart and the same index as RefClose. Right after the study was added
+        // it may not be found or filled yet: the slot is then skipped (the next call tries again) and the warning text
+        // is shown when this lasts (see after the loop).
+        int predID = sc.GetStudyIDByName(refChartNum, "DiNapoli MACD Predictor", 0);
+        SCFloatArray PredArr;
+        if (predID > 0)
+            sc.GetStudyArrayFromChartUsingID(refChartNum, predID, 0, PredArr);
+        int predSize = (predID > 0) ? PredArr.GetArraySize() : 0;
+        // MACDPredictor writes its first value at reference bar 25, so a zero at the last closed bar means "not filled"
+        bool predReady = (predID > 0 && predSize >= refSize && (refSize <= 26 || PredArr[refSize - 2] != 0.0f));
+        if (!predReady)
         {
-            if (d == 0)
-            {
-                FastEMA[0]    = RefClose[0];
-                SlowEMA[0]    = RefClose[0];
-                SignalLine[0] = 0;
-                RefMACDP[0]   = 0;
-                continue;
-            }
-
-            FastEMA[d]    = (float)(RefClose[d] * alphaFast    + FastEMA[d-1]    * (1.0 - alphaFast));
-            SlowEMA[d]    = (float)(RefClose[d] * alphaSlow    + SlowEMA[d-1]    * (1.0 - alphaSlow));
-
-            double macd   = (double)FastEMA[d] - (double)SlowEMA[d];
-            SignalLine[d] = (float)(macd * alphaSignal + SignalLine[d-1] * (1.0 - alphaSignal));
-
-            RefMACDP[d] = (d >= MinBars)
-                ? sc.RoundToTickSize((float)((SignalLine[d] - FastEMA[d] * 0.787 + SlowEMA[d] * 0.892) / denominator))
-                : 0;
+            anyPredictorMissing = true;
+            continue;
         }
 
         // Petla mapowania: kazdy bar biezacego wykresu → najblizszy bar ref wykresu
@@ -431,7 +479,7 @@ SCSFExport scsf_MACDP_MultiTF2(SCStudyInterfaceRef sc)
             }
             int displayIdx = refIdx - 1;  // ← ZMIANA: shift o 1 bar HTF (jak GraphicalDisplacement=1, ale w skali HTF)
 
-            sc.Subgraph[i][j] = (displayIdx >= MinBars) ? RefMACDP[displayIdx] : 0;
+            sc.Subgraph[i][j] = (displayIdx >= MinBars && displayIdx < predSize) ? PredArr[displayIdx] : 0;
 
             if (sc.IsFullRecalculation && j >= MapDiagFromBar)
             {
@@ -489,6 +537,13 @@ SCSFExport scsf_MACDP_MultiTF2(SCStudyInterfaceRef sc)
         // Dane gotowe — pokaz linie
         sc.Subgraph[i].DrawStyle = DRAWSTYLE_LINE;
     }
+
+    // --- Warning text when a predictor is missing. Not on a full recalculation: the study was just added then and
+    // is expected to be ready on the next one; the text is removed as soon as every active slot has its predictor. ---
+    if (!anyPredictorMissing)
+        ShowPredictorWarning(sc, false);
+    else if (!sc.IsFullRecalculation)
+        ShowPredictorWarning(sc, true);
 
     // --- AKTUALIZACJA UI: etykiety i stany przyciskow dla wszystkich 7 slotow ---
     for (int i = 0; i < 7; i++)
