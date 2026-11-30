@@ -37,7 +37,7 @@ SCSFExport scsf_MACDP_MultiTF2(SCStudyInterfaceRef sc)
         sc.Input[8].SetYesNo(1);   // domyslnie ukryte
         sc.Input[9].Name = "Projekcja do konca baru HTF";  // ← ZMIANA
         sc.Input[9].SetYesNo(1);   // domyslnie wlaczona
-        sc.Input[10].Name = "Zakres referencji przez wskaznik pomocniczy (H4/H1/M20)";
+        sc.Input[10].Name = "Zakres referencji przez wskaznik pomocniczy (wszystkie przyciski)";
         sc.Input[10].SetYesNo(1);  // stage 1 test: yes = the helper study sets the date range of the reference chart
 
         sc.NumberOfForwardColumns = 100;  // ← ZMIANA: rezerwuje 100 forward bars (~33h na M20)
@@ -129,6 +129,14 @@ SCSFExport scsf_MACDP_MultiTF2(SCStudyInterfaceRef sc)
     // Days of data kept after the last bar of this chart (Date Range To counts trading days: the evening session
     // of a calendar day belongs to the next trading day, and after a Friday comes a weekend).
     static const int RefForwardDays = 3;
+
+    // Daily slots (Q1, Monthly, W1, D1): the span of the reference chart is Min Bars (+ RefExtraBars) bars of that interval,
+    // converted to calendar days with these numbers (rounded up: weekends and holidays included), and counted back
+    // from the last bar of this chart. Intraday slots keep the fixed RefDays.
+    static const double HTFCalendarDaysPerBar[7] = { 91.0, 31.0, 7.0, 1.5, 0.0, 0.0, 0.0 };
+
+    // Bars on top of Min Bars: the line shows reference bar - 1, so the last bar of this chart needs a bit more than Min Bars before it.
+    static const int RefExtraBars = 10;
 
     int MinBars = sc.Input[7].GetInt();
 
@@ -224,11 +232,13 @@ SCSFExport scsf_MACDP_MultiTF2(SCStudyInterfaceRef sc)
                 }
             }
 
-            // --- Helper study on the reference chart: it sets the date range of that chart (intraday slots) ---
-            // From = trading day of the last bar of this chart minus RefDays. To = that trading day plus RefForwardDays
+            // --- Helper study on the reference chart: it sets the date range of that chart (all slots) ---
+            // From = intraday slots: trading day of the last bar of this chart minus RefDays.
+            //        daily slots: trading day of the FIRST bar of this chart minus Min Bars worth of days (the line then covers the whole chart).
+            // To = trading day of the last bar of this chart plus RefForwardDays
             // when that is before today (a view in the past or a replay), else 0 = latest data.
             // The values are written only when they differ, so repeated full recalculations cannot reload the chart in a loop.
-            if (refChartNum != 0 && HTFIsIntraday[i] && sc.Input[10].GetYesNo() && sc.ArraySize > 0)
+            if (refChartNum != 0 && sc.Input[10].GetYesNo() && sc.ArraySize > 0)
             {
                 int workerID = sc.GetStudyIDByName(refChartNum, "MACDP Ref Range", 0);
                 if (workerID == 0)
@@ -251,7 +261,17 @@ SCSFExport scsf_MACDP_MultiTF2(SCStudyInterfaceRef sc)
                 if (workerID > 0)
                 {
                     int lastDay = sc.GetTradingDayDateForChartNumber(sc.ChartNumber, sc.BaseDateTimeIn[sc.ArraySize - 1]);
-                    int refFromDate = lastDay - RefDays;
+                    int refSpanDays = RefDays;
+                    int refAnchorDay = lastDay;
+                    if (!HTFIsIntraday[i])
+                    {
+                        double spanNeeded = (MinBars + RefExtraBars) * HTFCalendarDaysPerBar[i];
+                        refSpanDays = (int)spanNeeded;
+                        if ((double)refSpanDays < spanNeeded)
+                            refSpanDays++;   // round up
+                        refAnchorDay = sc.GetTradingDayDateForChartNumber(sc.ChartNumber, sc.BaseDateTimeIn[0]);
+                    }
+                    int refFromDate = refAnchorDay - refSpanDays;
                     int refToDate = (lastDay + RefForwardDays < sc.CurrentSystemDateTime.GetDate()) ? lastDay + RefForwardDays : 0;
 
                     int curUse = 0, curFrom = 0, curTo = 0;
@@ -290,6 +310,26 @@ SCSFExport scsf_MACDP_MultiTF2(SCStudyInterfaceRef sc)
 
         // Guard conditions
         if (refSize == 0) continue;   // dane sie laduja — GetChartBaseData wywoła auto-trigger
+
+        // DIAG (temporary, daily slots): once per full recalculation, which reference bar the last bar of this chart maps to
+        if (sc.IsFullRecalculation && !HTFIsIntraday[i] && sc.ArraySize > 0)
+        {
+            SCDateTimeArray DiagRefTimes;
+            sc.GetChartDateTimeArray(refChartNum, DiagRefTimes);
+            int DiagMatch = sc.GetNearestMatchForDateTimeIndex(refChartNum, sc.ArraySize - 1);
+            if (DiagRefTimes.GetArraySize() > 0 && DiagMatch >= 0 && DiagMatch < DiagRefTimes.GetArraySize())
+            {
+                SCString DiagMsg;
+                DiagMsg.Format("MACDP DIAG daily slot %d: ref bars %d, ref first %s, ref last %s, this chart last bar %s -> ref index %d = %s",
+                    i, refSize,
+                    sc.DateTimeToString(DiagRefTimes[0], FLAG_DT_COMPLETE_DATETIME).GetChars(),
+                    sc.DateTimeToString(DiagRefTimes[DiagRefTimes.GetArraySize() - 1], FLAG_DT_COMPLETE_DATETIME).GetChars(),
+                    sc.DateTimeToString(sc.BaseDateTimeIn[sc.ArraySize - 1], FLAG_DT_COMPLETE_DATETIME).GetChars(),
+                    DiagMatch,
+                    sc.DateTimeToString(DiagRefTimes[DiagMatch], FLAG_DT_COMPLETE_DATETIME).GetChars());
+                sc.AddMessageToLog(DiagMsg, 0);
+            }
+        }
 
         if (refSize < MinBars)
         {
@@ -354,12 +394,66 @@ SCSFExport scsf_MACDP_MultiTF2(SCStudyInterfaceRef sc)
         // Efekt "schodkow" wynika automatycznie — ta sama wartosc D1 dla wielu barow H4
         int mapFrom = sc.IsFullRecalculation ? 0 : sc.UpdateStartIndex;
 
+        // DIAG (temporary): once per full recalculation, the last 120 bars of this chart: where the reference bar changes,
+        // for the match that is used and for a comparison match (intraday slots: the nearest match; daily slots: the match
+        // by the time of the bar), with the start and end of the reference bar and, for daily slots, the trading day
+        SCDateTimeArray MapDiagTimes;
+        const int MapDiagFromBar = max(0, sc.ArraySize - 120);
+        int MapDiagPrevContaining = -999;
+        int MapDiagPrevNearest = -999;
+        if (sc.IsFullRecalculation && sc.ArraySize > 0)
+        {
+            sc.GetChartDateTimeArray(refChartNum, MapDiagTimes);
+
+            SCString MapZoneMsg;
+            MapZoneMsg.Format("MACDP DIAG map slot %d: this chart zone %s, ref chart %d zone %s, seconds per bar %d, ref bars %d",
+                i, sc.GetChartTimeZone(sc.ChartNumber).GetChars(), refChartNum, sc.GetChartTimeZone(refChartNum).GetChars(),
+                sc.SecondsPerBar, refSize);
+            sc.AddMessageToLog(MapZoneMsg, 0);
+        }
+
         for (int j = mapFrom; j < sc.ArraySize; j++)
         {
-            int refIdx    = sc.GetNearestMatchForDateTimeIndex(refChartNum, j);
+            // Containing match: the reference bar whose start and end contain the time of bar j of this chart.
+            // The nearest match (used before) picks the closest bar start, which moves the step by about half a reference bar.
+            // Daily slots (Q1, Monthly, W1, D1): the bars of the reference chart carry the date of their trading day, and the evening
+            // session (from 18:00) belongs to the NEXT trading day, so the key is the trading day of bar j, not its calendar time.
+            int refIdx = 0;
+            int MapTradingDay = 0;
+            if (HTFIsIntraday[i])
+            {
+                refIdx = sc.GetContainingIndexForDateTimeIndex(refChartNum, j);  // ← ZMIANA
+            }
+            else
+            {
+                MapTradingDay = sc.GetTradingDayDateForChartNumber(sc.ChartNumber, sc.BaseDateTimeIn[j]);  // ← ZMIANA
+                refIdx = sc.GetContainingIndexForSCDateTime(refChartNum, SCDateTime(MapTradingDay, 0));
+            }
             int displayIdx = refIdx - 1;  // ← ZMIANA: shift o 1 bar HTF (jak GraphicalDisplacement=1, ale w skali HTF)
 
             sc.Subgraph[i][j] = (displayIdx >= MinBars) ? RefMACDP[displayIdx] : 0;
+
+            if (sc.IsFullRecalculation && j >= MapDiagFromBar)
+            {
+                int MapDiagNearest = HTFIsIntraday[i] ? sc.GetNearestMatchForDateTimeIndex(refChartNum, j) : sc.GetContainingIndexForDateTimeIndex(refChartNum, j);
+                if (refIdx != MapDiagPrevContaining || MapDiagNearest != MapDiagPrevNearest)
+                {
+                    int RefCount = MapDiagTimes.GetArraySize();
+                    SCString ContStart = (refIdx >= 0 && refIdx < RefCount) ? sc.DateTimeToString(MapDiagTimes[refIdx], FLAG_DT_COMPLETE_DATETIME) : SCString("-");
+                    SCString ContEnd   = (refIdx >= 0 && refIdx < RefCount) ? sc.DateTimeToString(sc.GetEndingDateTimeForBarIndexFromChart(refChartNum, refIdx), FLAG_DT_COMPLETE_DATETIME) : SCString("-");
+                    SCString NearStart = (MapDiagNearest >= 0 && MapDiagNearest < RefCount) ? sc.DateTimeToString(MapDiagTimes[MapDiagNearest], FLAG_DT_COMPLETE_DATETIME) : SCString("-");
+
+                    SCString MapDiagMsg;
+                    SCString DayText = HTFIsIntraday[i] ? SCString("-") : sc.DateTimeToString(SCDateTime(MapTradingDay, 0), FLAG_DT_COMPLETE_DATE);
+                    MapDiagMsg.Format("MACDP DIAG map slot %d: bar %d at %s, trading day %s -> used %d [%s .. %s], %s %d [%s]",
+                        i, j, sc.DateTimeToString(sc.BaseDateTimeIn[j], FLAG_DT_COMPLETE_DATETIME).GetChars(), DayText.GetChars(),
+                        refIdx, ContStart.GetChars(), ContEnd.GetChars(),
+                        HTFIsIntraday[i] ? "nearest" : "by bar time", MapDiagNearest, NearStart.GetChars());
+                    sc.AddMessageToLog(MapDiagMsg, 0);
+                }
+                MapDiagPrevContaining = refIdx;
+                MapDiagPrevNearest = MapDiagNearest;
+            }
         }
 
         // Forward projection: zapisz wartosc do forward columns  // ← ZMIANA
@@ -413,7 +507,7 @@ SCSFExport scsf_MACDP_MultiTF2(SCStudyInterfaceRef sc)
     }
 }
 
-// Helper study, added by scsf_MACDP_MultiTF2 to its hidden reference charts (intraday slots).
+// Helper study, added by scsf_MACDP_MultiTF2 to its hidden reference charts (all slots).
 // It sets the date range of the chart it sits on from three inputs that the manager writes
 // (the API cannot set the range of another chart). Idle while input 0 is 0.
 SCSFExport scsf_MACDP_RefRange(SCStudyInterfaceRef sc)
