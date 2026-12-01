@@ -75,6 +75,22 @@ static void LogRefChartStudies(SCStudyInterfaceRef sc, const char* Tag, int Slot
     sc.AddMessageToLog(Msg, 0);
 }
 
+// The key of the HTF period (trading day, trading week = date of its Monday, month, quarter) that a trading day belongs to.
+// Slots: 0=Q1, 1=Monthly, 2=W1, 3=D1. Used by the forward projection to find the end of the current daily-slot bar.
+static int HTFPeriodKey(int Slot, int TradingDay)
+{
+    SCDateTime D(TradingDay, 0);
+    if (Slot == 3)
+        return TradingDay;
+    if (Slot == 2)
+        return TradingDay - D.GetDayOfWeekMondayBased();
+    if (Slot == 1)
+        return D.GetYear() * 12 + D.GetMonth();
+    if (Slot == 0)
+        return D.GetYear() * 4 + (D.GetMonth() - 1) / 3;
+    return 0;
+}
+
 SCSFExport scsf_MACDP_MultiTF2(SCStudyInterfaceRef sc)
 {
     // Sloty HTF: 0=Q1, 1=Monthly, 2=W1, 3=D1, 4=H4, 5=H1, 6=M20
@@ -117,7 +133,7 @@ SCSFExport scsf_MACDP_MultiTF2(SCStudyInterfaceRef sc)
         sc.NumberOfForwardColumns = 100;  // ← ZMIANA: rezerwuje 100 forward bars (~33h na M20)
 
         const char* SGNames[7] = {
-            "MACDP Q1", "MACDP Monthly", "MACDP W1", "MACDP D1",
+            "MACDP Q1", "MACDP M1", "MACDP W1", "MACDP D1",
             "MACDP H4", "MACDP H1",     "MACDP M20"
         };
 
@@ -141,6 +157,11 @@ SCSFExport scsf_MACDP_MultiTF2(SCStudyInterfaceRef sc)
     // Wymuszamy NumberOfForwardColumns dla istniejacych instancji (SetDefaults nie nadpisuje zapisanych)  // ← ZMIANA
     if (sc.NumberOfForwardColumns < 100)
         sc.NumberOfForwardColumns = 100;
+
+    // Projection stage 1A experiment: Sierra's own studies that write into the forward columns also set this on every
+    // subgraph they write (Studies2.cpp 1610-1612: NumberOfForwardColumns - 1). Set outside SetDefaults, like the line above.
+    for (int i = 0; i < 7; i++)
+        sc.Subgraph[i].ExtendedArrayElementsToGraph = sc.NumberOfForwardColumns - 1;
 
     // --- CLEANUP: zamknij wszystkie ref wykresy przy usuwaniu wskaznika z wykresu ---
     if (sc.LastCallToFunction)
@@ -574,34 +595,140 @@ SCSFExport scsf_MACDP_MultiTF2(SCStudyInterfaceRef sc)
             }
         }
 
-        // Forward projection: zapisz wartosc do forward columns  // ← ZMIANA
-        // ExtendedArrayElementsToGraph nie dziala — trzeba uzyc NumberOfForwardColumns
-        // i recznie zapisac wartosci do sc.Subgraph[i][sc.ArraySize + k]
+        // Forward projection: the line over the CURRENT HTF bar (the one that contains the last bar of this chart) continues,
+        // with the same value, to the end of that HTF bar. The value of the next HTF bar is not drawn.
+        // Only the forward columns of this chart are written (NumberOfForwardColumns + ExtendedArrayElementsToGraph).
+        // The end is found from the times of the forward columns (sc.BaseDateTimeIn beyond ArraySize). In the DIAG log they
+        // skip the daily break (17:00-18:00) but not the weekend, so a column does not mean an open market:
+        //   intraday slots: the column time is before the nominal end of the HTF bar (its start + its length); the end time that
+        //     Sierra reports for the live bar is only the time of its last tick (06:07 for an H4 bar that started at 06:00)
+        //   daily slots: the trading day of the column is a weekday and lies in the same trading day, trading week, month or
+        //     quarter as the last bar (a daily reference bar starts and ends at 00:00 of its date, so its end time is useless)
         {
+            const int ProjMaxCols = sc.NumberOfForwardColumns - 1;   // Sierra's own studies extend the subgraph by NumberOfForwardColumns - 1
             int forwardBars = 0;
-            if (sc.Input[9].GetYesNo() && sc.SecondsPerBar > 0)
+            int ProjFirstOut = -1;    // first forward column outside the HTF bar; -1 = none within ProjMaxCols (the line is cut)
+            int ProjContIdx = -1;     // the HTF bar that contains the last bar of this chart (the lookup of the mapping, D-14)
+            int ProjTradingDay = 0;
+            SCDateTime ProjEnd;       // intraday slots: nominal end of that HTF bar
+
+            if (sc.Input[9].GetYesNo() && sc.ArraySize > 0 && ProjMaxCols > 0)
             {
-                SCDateTime htfBarEndDT = sc.GetEndingDateTimeForBarIndexFromChart(refChartNum, refSize - 1);
-                SCDateTime currentDT   = sc.BaseDateTimeIn[sc.ArraySize - 1];
-                if (htfBarEndDT > currentDT)
+                const int ProjLastBar = sc.ArraySize - 1;
+                ProjTradingDay = sc.GetTradingDayDateForChartNumber(sc.ChartNumber, sc.BaseDateTimeIn[ProjLastBar]);
+
+                if (HTFIsIntraday[i])
                 {
-                    int barsElapsed = 0;
-                    for (int j = sc.ArraySize - 1; j >= 0 && barsElapsed < 2000; j--)
+                    ProjContIdx = sc.GetContainingIndexForDateTimeIndex(refChartNum, ProjLastBar);
+                    SCDateTimeArray ProjRefTimes;
+                    sc.GetChartDateTimeArray(refChartNum, ProjRefTimes);
+                    if (ProjContIdx >= 0 && ProjContIdx < ProjRefTimes.GetArraySize())
                     {
-                        if (sc.GetNearestMatchForDateTimeIndex(refChartNum, j) == refSize - 1)
-                            barsElapsed++;
-                        else
-                            break;
+                        SCDateTime ProjStart = ProjRefTimes[ProjContIdx];
+                        ProjEnd = ProjStart + SCDateTime::SECONDS(HTFBarSeconds[i]);
                     }
-                    int approxTotal = HTFApproxTradingSeconds[i] / sc.SecondsPerBar;
-                    forwardBars = min(sc.NumberOfForwardColumns, max(0, approxTotal - barsElapsed) + 2);
+                    else
+                        ProjContIdx = -1;
+                }
+                else
+                {
+                    ProjContIdx = sc.GetContainingIndexForSCDateTime(refChartNum, SCDateTime(ProjTradingDay, 0));
+                }
+
+                if (ProjContIdx >= 0)
+                {
+                    const int ProjLastKey = HTFPeriodKey(i, ProjTradingDay);
+                    for (int k = 0; k < ProjMaxCols; k++)
+                    {
+                        const SCDateTime ColTime = sc.BaseDateTimeIn[sc.ArraySize + k];
+                        bool Inside;
+                        if (HTFIsIntraday[i])
+                        {
+                            Inside = (ProjEnd > ColTime);
+                        }
+                        else
+                        {
+                            const int ColDay = sc.GetTradingDayDateForChartNumber(sc.ChartNumber, ColTime);
+                            Inside = (SCDateTime(ColDay, 0).GetDayOfWeekMondayBased() <= 4 && HTFPeriodKey(i, ColDay) == ProjLastKey);
+                        }
+
+                        if (!Inside)
+                        {
+                            ProjFirstOut = k;
+                            break;
+                        }
+                        forwardBars++;
+                    }
                 }
             }
-            float projVal = sc.Subgraph[i][sc.ArraySize - 1];
+
+            const float projVal = sc.Subgraph[i][sc.ArraySize - 1];
             for (int k = 0; k < forwardBars; k++)
                 sc.Subgraph[i][sc.ArraySize + k] = projVal;
-            if (forwardBars < sc.NumberOfForwardColumns)
-                sc.Subgraph[i][sc.ArraySize + forwardBars] = 0;  // przerwij linie po projekcji
+            for (int k = forwardBars; k < ProjMaxCols; k++)
+                sc.Subgraph[i][sc.ArraySize + k] = 0;   // stop the line after the projection and clear what an earlier call left
+
+            // DIAG (temporary): logged at a full recalculation and when ArraySize, the reference bar count, the HTF bar of the
+            // last bar or forwardBars change (not on every tick). Nothing here changes what is drawn.
+            if (sc.ArraySize > 0 && ProjMaxCols > 0)
+            {
+                unsigned int DiagHash = (unsigned int)sc.ArraySize;
+                DiagHash = DiagHash * 31u + (unsigned int)refSize;
+                DiagHash = DiagHash * 31u + (unsigned int)(ProjContIdx + 1);
+                DiagHash = DiagHash * 31u + (unsigned int)forwardBars;
+                int& DiagSig = sc.GetPersistentInt(30 + i);   // persistents 30-36: last logged signature per slot
+
+                if (sc.IsFullRecalculation || DiagSig != (int)DiagHash)
+                {
+                    DiagSig = (int)DiagHash;
+
+                    SCString StartText("-");
+                    if (ProjContIdx >= 0)
+                    {
+                        SCDateTimeArray DiagRefTimes;
+                        sc.GetChartDateTimeArray(refChartNum, DiagRefTimes);
+                        if (ProjContIdx < DiagRefTimes.GetArraySize())
+                            StartText = sc.DateTimeToString(DiagRefTimes[ProjContIdx], FLAG_DT_COMPLETE_DATETIME);
+                    }
+                    SCString EndText("-");
+                    if (ProjContIdx >= 0 && HTFIsIntraday[i])
+                        EndText = sc.DateTimeToString(ProjEnd, FLAG_DT_COMPLETE_DATETIME);
+
+                    SCString DiagMsg1;
+                    DiagMsg1.Format("MACDP DIAG proj slot %d: full recalc %d, ArraySize %d, NCF %d, ExtElems %d, refSize %d, input9 %d | last bar %s, trading day %s -> HTF idx %d, start %s, nominal end %s | forwardBars %d of max %d, first outside k %d%s",
+                        i, sc.IsFullRecalculation ? 1 : 0, sc.ArraySize, sc.NumberOfForwardColumns, sc.Subgraph[i].ExtendedArrayElementsToGraph, refSize, sc.Input[9].GetYesNo() ? 1 : 0,
+                        sc.DateTimeToString(sc.BaseDateTimeIn[sc.ArraySize - 1], FLAG_DT_COMPLETE_DATETIME).GetChars(),
+                        sc.DateTimeToString(SCDateTime(ProjTradingDay, 0), FLAG_DT_COMPLETE_DATE).GetChars(),
+                        ProjContIdx, StartText.GetChars(), EndText.GetChars(),
+                        forwardBars, ProjMaxCols, ProjFirstOut,
+                        (ProjContIdx >= 0 && ProjFirstOut < 0) ? " CUT: the HTF bar is longer than the forward columns" : "");
+                    sc.AddMessageToLog(DiagMsg1, 0);
+
+                    // Times of some forward columns: the first, the last inside the HTF bar, the first outside, the last one
+                    SCString ColsText;
+                    const int DiagShow[4] = { 0, forwardBars - 1, ProjFirstOut, ProjMaxCols - 1 };
+                    for (int s = 0; s < 4; s++)
+                    {
+                        const int k = DiagShow[s];
+                        if (k < 0 || k >= ProjMaxCols)
+                            continue;
+                        const SCDateTime ColTime = sc.BaseDateTimeIn[sc.ArraySize + k];
+                        ColsText.AppendFormat(" [k%d %s, trading day %s]", k,
+                            sc.DateTimeToString(ColTime, FLAG_DT_COMPLETE_DATETIME).GetChars(),
+                            sc.DateTimeToString(SCDateTime(sc.GetTradingDayDateForChartNumber(sc.ChartNumber, ColTime), 0), FLAG_DT_COMPLETE_DATE).GetChars());
+                    }
+
+                    // What was written (read back): last bar, first forward column, last projected column, the zero after it
+                    const float RbFirst    = sc.Subgraph[i][sc.ArraySize];
+                    const float RbLastProj = (forwardBars > 0) ? sc.Subgraph[i][sc.ArraySize + forwardBars - 1] : 0.0f;
+                    const float RbAfter    = (forwardBars < ProjMaxCols) ? sc.Subgraph[i][sc.ArraySize + forwardBars] : 0.0f;
+
+                    SCString DiagMsg2;
+                    DiagMsg2.Format("MACDP DIAG proj cols slot %d:%s | read back: last bar %.2f, k0 %.2f, last projected %.2f, after %.2f",
+                        i, ColsText.GetChars(), (double)sc.Subgraph[i][sc.ArraySize - 1], (double)RbFirst, (double)RbLastProj, (double)RbAfter);
+                    sc.AddMessageToLog(DiagMsg2, 0);
+                }
+            }
         }
 
         // Dane gotowe — pokaz linie
