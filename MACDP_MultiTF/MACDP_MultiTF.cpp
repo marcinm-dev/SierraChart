@@ -50,35 +50,30 @@ static void ShowChartWarning(SCStudyInterfaceRef sc, const char* Text)
 
 // A slot that cannot draw its line: the problem is noted per slot. The first moments of a problem are normal (a button just
 // pressed, a reference chart still loading, the new bar of the HTF chart whose predictor value is not calculated yet), so it
-// is added to AllText (the text on the chart) and logged only after it has lasted 5 s. Persistent SCDateTime 40-46 = when the
-// problem started (0 = none), persistent int 70-76 = already logged in this problem.
-static void NoteSlotProblem(SCStudyInterfaceRef sc, int Slot, const char* SlotLabel, const char* Problem, SCString& AllText)
+// is added to AllText (the text on the chart) only after it has lasted HoldSeconds: 3 s, and 10 s for a problem that
+// can be only a slow load (the data of a continuous contract may take longer). Persistent SCDateTime 40-46 = when the
+// problem started (0 = none). Channel 0 = the slot cannot draw its line; channel 1 = the time zone of the reference chart
+// differs (the line is drawn); a channel has its own timer, at +100. Nothing is written to the Message Log.
+static const double ProblemHoldSeconds = 3.0;
+static const double LoadingProblemHoldSeconds = 10.0;
+
+static void NoteSlotProblem(SCStudyInterfaceRef sc, int Slot, const char* SlotLabel, const char* Problem, SCString& AllText, int Channel = 0, double HoldSeconds = ProblemHoldSeconds)
 {
-    SCDateTime& Since = sc.GetPersistentSCDateTime(40 + Slot);
+    SCDateTime& Since = sc.GetPersistentSCDateTime(40 + Slot + 100 * Channel);
     if (Since.GetAsDouble() == 0.0)
         Since = sc.CurrentSystemDateTime;
 
     const double Seconds = (sc.CurrentSystemDateTime.GetAsDouble() - Since.GetAsDouble()) * 86400.0;
-    if (Seconds < 5.0)
+    if (Seconds < HoldSeconds)
         return;
-
-    int& Logged = sc.GetPersistentInt(70 + Slot);
-    if (Logged == 0)
-    {
-        Logged = 1;
-        SCString Msg;
-        Msg.Format("MACDP Multi-TF %s: %s", SlotLabel, Problem);
-        sc.AddMessageToLog(Msg, 0);
-    }
 
     AllText.AppendFormat("%s%s: %s", AllText.GetLength() > 0 ? "\n" : "", SlotLabel, Problem);
 }
 
 // The slot is fine (or switched off): forget its problem.
-static void ClearSlotProblem(SCStudyInterfaceRef sc, int Slot)
+static void ClearSlotProblem(SCStudyInterfaceRef sc, int Slot, int Channel = 0)
 {
-    sc.GetPersistentSCDateTime(40 + Slot) = 0.0;
-    sc.GetPersistentInt(70 + Slot) = 0;
+    sc.GetPersistentSCDateTime(40 + Slot + 100 * Channel) = 0.0;
 }
 
 // The key of the HTF period (trading day, trading week = date of its Monday, month, quarter) that a trading day belongs to.
@@ -99,10 +94,10 @@ static int HTFPeriodKey(int Slot, int TradingDay)
 
 SCSFExport scsf_MACDP_MultiTF2(SCStudyInterfaceRef sc)
 {
-    // Sloty HTF: 0=Q1, 1=Monthly, 2=W1, 3=D1, 4=H4, 5=H1, 6=M20
+    // HTF slots: 0=Q1, 1=Monthly, 2=W1, 3=D1, 4=H4, 5=H1, 6=M20
     // Subgraph[i]            = the Predictor line of slot i (visible on the current chart)
     // The predictor values are NOT calculated here: each reference chart gets the MACDPredictor study (added by this study),
-    // and this study reads its subgraph 0 (indexed by reference bar). The subgraph arrays (Arrays) are not used.
+    // and this study reads its subgraph 0 (indexed by reference bar). The extra arrays of the subgraphs (Subgraph[i].Arrays) are not used; the main data array Subgraph[i][j] holds the drawn line.
     // PersistentInt(0..6)    = refChartNumber per slot (kept while the slot is off if its chart takes part in Bar Replay: closed later)
     // PersistentInt(10..16)  = active state per slot (1=on, 0=off)
     // PersistentInt(20..26)  = reference chart number of the last MACDPredictor add per slot (0 = none)
@@ -110,7 +105,14 @@ SCSFExport scsf_MACDP_MultiTF2(SCStudyInterfaceRef sc)
     // PersistentInt(50)      = number of the warning text drawing (a slot cannot draw its line)
     // PersistentInt(60..66)  = reference chart number of the last helper (MACDP Ref Range) add per slot (0 = none)
     // PersistentSCDateTime(60..66) = time of that add (a second add is held back for 5 s)
-    // PersistentSCDateTime(40..46) = when a slot's problem started (0 = none); PersistentInt(70..76) = that problem is logged
+    // PersistentSCDateTime(40..46) = when a slot's problem started (0 = none)
+    // PersistentSCDateTime(140..146) = the same for the time-zone warning (channel 1 of NoteSlotProblem)
+    // PersistentInt(30..36)  = MACDPredictor adds on the current reference chart of the slot (at most MaxStudyAddTries)
+    // PersistentInt(90..96)  = helper adds on the current reference chart of the slot (at most MaxStudyAddTries)
+    // PersistentInt(110..116) = 1 when the last attempt to open the reference chart of the slot returned no chart
+    // PersistentSCDateTime(240..246) = the same as 40..46 for the 'helper study missing' text (channel 2 of NoteSlotProblem)
+    // PersistentInt(80) = the startup cleanup of leftover reference charts is finished; PersistentSCDateTime(80) = its first call
+    // Input(12..18)         = reference chart number per slot, mirrored from PersistentInt(0..6) and saved with the chart (hidden)
 
     // Line colour (R, G, B) and width of each slot. Set in SetDefaults and forced again on every call (see the end of the
     // function), so a saved instance and the Settings dialog cannot change them.
@@ -147,17 +149,23 @@ SCSFExport scsf_MACDP_MultiTF2(SCStudyInterfaceRef sc)
         for (int i = 0; i < 7; i++)
             sc.Input[i].SetIntLimits(1, 150);   // a Control Bar button number (0 would match every call without a button event)
         sc.Input[7].Name = "Min Bars HTF";         sc.Input[7].SetInt(100);
+        sc.Input[7].SetIntLimits(0, 1000);   // a negative number of bars makes no sense; 1000 is the upper limit chosen by the user (a huge value gave a huge date span)
         sc.Input[8].Name = "Hide reference charts (HideNewChart)";
         sc.Input[8].SetYesNo(1);   // hidden by default
         sc.Input[9].Name = "Projection to the end of the HTF bar";  // ← ZMIANA
         sc.Input[9].SetYesNo(1);   // on by default
         // Input 10 (the helper study sets the date range of the reference chart) has no Name: it is hidden in the settings
         // window but still read by the code. It stays Yes; without it moving the date back, Bar Replay and Q1 do not work.
-        sc.ProcessStudyUnsetInputs = 1;   // input 10 is unnamed and input 11 after it is named
-        sc.Input[10].SetYesNo(1);  // stage 1 test: yes = the helper study sets the date range of the reference chart
+        sc.ProcessStudyUnsetInputs = 1;   // input 10 is unnamed and input 11 after it is named; inputs 12-18 are unnamed
+        sc.Input[10].SetYesNo(1);  // yes = the helper study sets the date range of the reference chart
         sc.Input[11].Name = "Continuous chart for Q1 M1 W1 (Date Rule Rollover)";
         sc.Input[11].SetCustomInputStrings("Same as main chart;Yes;No");
         sc.Input[11].SetCustomInputIndex(0);   // 0 = same as the main chart (the behaviour before this input existed)
+        // Inputs 12-18 (no Name = hidden): the reference chart number of each slot, written by the study. They are saved with the
+        // chart, so after a Sierra restart they tell which hidden reference charts an earlier session left in the chartbook
+        // (see STARTUP CLEANUP). Do not change them by hand.
+        for (int i = 12; i < 19; i++)
+            sc.Input[i].SetInt(0);
 
         sc.NumberOfForwardColumns = 100;  // ← ZMIANA: reserves 100 forward bars (~33 h on M20)
 
@@ -187,8 +195,9 @@ SCSFExport scsf_MACDP_MultiTF2(SCStudyInterfaceRef sc)
     if (sc.NumberOfForwardColumns < 100)
         sc.NumberOfForwardColumns = 100;
 
-    // Projection stage 1A experiment: Sierra's own studies that write into the forward columns also set this on every
-    // subgraph they write (Studies2.cpp 1610-1612: NumberOfForwardColumns - 1). Set outside SetDefaults, like the line above.
+    // Forward projection: Sierra's own studies that write into the forward columns also set this on every subgraph they
+    // write (Studies2.cpp 1610-1612: NumberOfForwardColumns - 1), so that those columns are graphed. Set outside SetDefaults,
+    // like the line above.
     for (int i = 0; i < 7; i++)
         sc.Subgraph[i].ExtendedArrayElementsToGraph = sc.NumberOfForwardColumns - 1;
 
@@ -205,7 +214,10 @@ SCSFExport scsf_MACDP_MultiTF2(SCStudyInterfaceRef sc)
             }
             sc.GetPersistentInt(20 + i) = 0;
             sc.GetPersistentInt(60 + i) = 0;
+            sc.GetPersistentInt(10 + i) = 0;   // the reference chart is closed, so the slot is no longer active
             ClearSlotProblem(sc, i);
+            ClearSlotProblem(sc, i, 1);
+            ClearSlotProblem(sc, i, 2);
         }
         ShowChartWarning(sc, "");
         return;
@@ -229,18 +241,6 @@ SCSFExport scsf_MACDP_MultiTF2(SCStudyInterfaceRef sc)
         20  * 60         // slot 6: M20
     };
 
-    // Approximate trading-session seconds per 1 HTF bar (for the forward projection)
-    // Daily: 1 US session = 6.5 h = 23400 s; weekly/monthly/quarterly = multiples
-    static const int HTFApproxTradingSeconds[7] = {
-        63 * 23400,   // slot 0: Q1      (~63 sessions)
-        21 * 23400,   // slot 1: Monthly (~21 sessions)
-         5 * 23400,   // slot 2: W1      (~5 sessions)
-             23400,   // slot 3: D1      (1 session)
-         240 * 60,    // slot 4: H4
-          60 * 60,    // slot 5: H1
-          20 * 60     // slot 6: M20
-    };
-
     static const char* HTFBtnLabels[7] = {
         "MACD Q1", "MACD M1", "MACD W1", "MACD D1", "MACD H4", "MACD H1", "MACD M20"
     };
@@ -259,6 +259,14 @@ SCSFExport scsf_MACDP_MultiTF2(SCStudyInterfaceRef sc)
 
     // Bars on top of Min Bars: the line shows reference bar - 1, so the last bar of this chart needs a bit more than Min Bars before it.
     static const int RefExtraBars = 10;
+
+    // How many times the manager adds MACDPredictor, and the helper, to one reference chart. A study that was just added is not
+    // found by name for a short time, so an add is repeated only after 5 s; after this many adds only the warning text stays.
+    static const int MaxStudyAddTries = 3;
+
+    // Seconds after an add of MACDPredictor or of the helper during which a second add is held back and the study is not yet
+    // reported as missing (a study that was just added is not found by name for about 0.3 s).
+    static const double StudyAddHoldSeconds = 5.0;
 
     int MinBars = sc.Input[7].GetInt();
 
@@ -298,7 +306,11 @@ SCSFExport scsf_MACDP_MultiTF2(SCStudyInterfaceRef sc)
                 sc.GetPersistentInt(60 + i) = 0;   // forget the helper add of the closed reference chart
             }
             ClearSlotProblem(sc, i);
-            for (int k = 0; k < sc.NumberOfForwardColumns; k++)  // ← ZMIANA: clears the forward positions
+            ClearSlotProblem(sc, i, 1);
+            ClearSlotProblem(sc, i, 2);
+            sc.GetPersistentInt(110 + i) = 0;   // forget a failed open of the closed reference chart
+            // The projection writes NumberOfForwardColumns - 1 columns (ProjMaxCols), so the same number is cleared
+            for (int k = 0; k < sc.NumberOfForwardColumns - 1; k++)  // ← ZMIANA: clears the forward positions
                 sc.Subgraph[i][sc.ArraySize + k] = 0;
             sc.Subgraph[i].DrawStyle = DRAWSTYLE_IGNORE;
         }
@@ -322,12 +334,67 @@ SCSFExport scsf_MACDP_MultiTF2(SCStudyInterfaceRef sc)
         sc.GetPersistentInt(60 + i) = 0;   // forget the helper add of the closed reference chart
     }
 
+    // --- STARTUP CLEANUP: hidden reference charts that an earlier session left in the saved chartbook ---
+    // The persistents are lost at a Sierra restart (every slot is OFF), but a chartbook saved while a slot was ON still holds its
+    // hidden reference chart. Inputs 12-18 remember the chart number per slot (written at the end of this function and saved with
+    // the chart), so a number found there while the slot is OFF in this session is a leftover. It is closed only when that chart
+    // still carries the helper study "MACDP Ref Range" (our mark), so a chart of the user is never closed. The charts of a chartbook
+    // load one after another and a chart that is not loaded yet looks like a missing one, so the attempts go on for a while.
+    static const double CleanupWindowSeconds = 30.0;
+    int& CleanupDone = sc.GetPersistentInt(80);
+    if (CleanupDone == 0 && sc.ArraySize > 0)
+    {
+        SCDateTime& CleanupStart = sc.GetPersistentSCDateTime(80);
+        if (CleanupStart.GetAsDouble() == 0.0)
+            CleanupStart = sc.CurrentSystemDateTime;
+
+        bool AllHandled = true;
+        for (int i = 0; i < 7; i++)
+        {
+            const int StoredNum = sc.Input[12 + i].GetInt();
+            if (StoredNum == 0) continue;
+            if (sc.GetPersistentInt(10 + i) != 0 || sc.GetPersistentInt(i) != 0) continue;   // the slot is in use in this session
+
+            if (StoredNum != sc.ChartNumber && sc.GetStudyIDByName(StoredNum, "MACDP Ref Range", 0) > 0)
+            {
+                sc.CloseChart(StoredNum);
+                sc.Input[12 + i].SetInt(0);
+            }
+            else
+                AllHandled = false;   // not found (yet): the chart may still be loading, or it is gone
+        }
+
+        if (AllHandled || (sc.CurrentSystemDateTime.GetAsDouble() - CleanupStart.GetAsDouble()) * 86400.0 > CleanupWindowSeconds)
+        {
+            CleanupDone = 1;   // the numbers that were never found are overwritten by the next step
+        }
+    }
+
+    // --- INTERVAL GUARD: the reference bar must be longer than the bar of this chart ---
+    // Worked out before the reference charts are opened, so that a slot that can never draw does not load a chart for nothing.
+    // Intraday main chart: compare seconds per bar (only an intraday slot can be too short). Daily-type main chart (Daily, Weekly,
+    // Monthly, Quarterly): sc.SecondsPerBar is stale there, so the chart is judged by its historical period (1 = days, 2 = weekly,
+    // 3 = monthly, 4 = quarterly): an intraday slot is always too short, a daily-type slot must have a longer period than this chart.
+    n_ACSIL::s_BarPeriod ThisBarPeriod;
+    sc.GetBarPeriodParametersForChart(sc.ChartNumber, ThisBarPeriod);
+    const bool ThisChartIsDailyType = (ThisBarPeriod.ChartDataType == DAILY_DATA);
+
+    bool HTFNotLarger[7];
+    for (int i = 0; i < 7; i++)
+    {
+        if (ThisChartIsDailyType)
+            HTFNotLarger[i] = HTFIsIntraday[i] || (HTFBarPeriod[i] <= (int)ThisBarPeriod.HistoricalChartBarPeriodType);
+        else
+            HTFNotLarger[i] = (HTFIsIntraday[i] && sc.SecondsPerBar > 0 && HTFBarSeconds[i] <= sc.SecondsPerBar);
+    }
+
     // --- OPEN REFERENCE CHARTS FOR ACTIVE SLOTS (only on a full recalculation) ---
     if (sc.IsFullRecalculation)
     {
         for (int i = 0; i < 7; i++)
         {
             if (sc.GetPersistentInt(10 + i) == 0) continue;   // slot not active
+            if (HTFNotLarger[i]) continue;   // it can never draw: no chart is opened for it (the slot loop shows the text)
 
             int& refChartNum = sc.GetPersistentInt(i);
 
@@ -386,6 +453,16 @@ SCSFExport scsf_MACDP_MultiTF2(SCStudyInterfaceRef sc)
 
             refChartNum = sc.OpenChartOrGetChartReference(params);
 
+            // A failed open is remembered, so that the slot loop can tell it from 'just switched on' and show a text
+            int& openFailed = sc.GetPersistentInt(110 + i);
+            if (refChartNum == 0)
+                openFailed = 1;
+            else if (openFailed != 0)
+            {
+                openFailed = 0;
+                ClearSlotProblem(sc, i);   // the timer of the 'could not be opened' text must not count for a later problem
+            }
+
             // --- Match the reference chart's time zone to this chart's (bars are mapped by date-time) ---
             // Called only when the zones differ, so it cannot loop on repeated full recalculations.
             if (refChartNum != 0)
@@ -415,10 +492,15 @@ SCSFExport scsf_MACDP_MultiTF2(SCStudyInterfaceRef sc)
                 int& helperAddedOnChart = sc.GetPersistentInt(60 + i);                 // reference chart number of the last add
                 SCDateTime& helperAddedAt = sc.GetPersistentSCDateTime(60 + i);       // time of the last add
                 const bool helperAddHeld = (helperAddedOnChart == refChartNum
-                    && (sc.CurrentSystemDateTime.GetAsDouble() - helperAddedAt.GetAsDouble()) * 86400.0 < 5.0);
+                    && (sc.CurrentSystemDateTime.GetAsDouble() - helperAddedAt.GetAsDouble()) * 86400.0 < StudyAddHoldSeconds);
 
-                if (workerID == 0 && !helperAddHeld)
+                int& helperAddTries = sc.GetPersistentInt(90 + i);   // adds on this reference chart
+                if (helperAddedOnChart != refChartNum)
+                    helperAddTries = 0;   // a new reference chart: count again
+
+                if (workerID == 0 && !helperAddHeld && helperAddTries < MaxStudyAddTries)
                 {
+                    helperAddTries++;
                     n_ACSIL::s_AddStudy AddStudy;
                     AddStudy.ChartNumber = refChartNum;
                     AddStudy.StudyID = 0;
@@ -469,13 +551,40 @@ SCSFExport scsf_MACDP_MultiTF2(SCStudyInterfaceRef sc)
     }
 
     // --- MAPPING FOR EACH ACTIVE SLOT (the predictor values are read from MACDPredictor on the reference chart) ---
-    SCString WarningText;   // one line per slot that cannot draw its line for longer than 5 s (NoteSlotProblem)
+    SCString WarningText;   // one line per slot that cannot draw its line for longer than 3 or 10 s (NoteSlotProblem)
+    SCString ZoneWarningText;   // one line per slot whose reference chart has another time zone for longer than 3 s
+    SCString RangeWarningText;   // one line per slot whose reference chart has no helper study (its date range is not set)
+    SCString ThisTimeZone = sc.GetChartTimeZone(sc.ChartNumber);
+
     for (int i = 0; i < 7; i++)
     {
         int& active      = sc.GetPersistentInt(10 + i);
         int& refChartNum = sc.GetPersistentInt(i);
 
-        if (active == 0 || refChartNum == 0) continue;
+        if (active == 0) continue;
+
+        // A slot that can never draw has no reference chart (the open step skips it): only the text. The check comes first
+        // so that the text shows although no chart exists. Hold 0 s: nothing is loading here, so there is nothing to wait for,
+        // and no chart means no further calls that could bring the text later (the text shows in the call of the click).
+        if (HTFNotLarger[i])
+        {
+            NoteSlotProblem(sc, i, HTFBtnLabels[i], "the HTF interval is not larger than the interval of this chart - check the HTF choice", WarningText, 0, 0.0);
+            continue;
+        }
+
+        if (refChartNum == 0)
+        {
+            // Just switched on, the reference chart is not opened yet: nothing is wrong. But when the last attempt to open it
+            // returned no chart (the open step sets the flag), the text shows at once (hold 0 s): with no reference chart no
+            // further call would bring it later, like the interval text above.
+            ClearSlotProblem(sc, i, 1);
+            ClearSlotProblem(sc, i, 2);
+            if (sc.GetPersistentInt(110 + i) != 0)
+                NoteSlotProblem(sc, i, HTFBtnLabels[i], "the reference chart could not be opened - switch the button off and on", WarningText, 0, 0.0);
+            else
+                ClearSlotProblem(sc, i);
+            continue;
+        }
 
         SCGraphData RefData;
         sc.GetChartBaseData(refChartNum, RefData);   // auto-trigger when the reference chart finishes loading
@@ -483,34 +592,52 @@ SCSFExport scsf_MACDP_MultiTF2(SCStudyInterfaceRef sc)
         int refSize = RefClose.GetArraySize();
 
         // Guard conditions
-        if (refSize == 0) continue;   // data is still loading: GetChartBaseData will trigger a call when it is ready
-
-        if (refSize < MinBars)
+        if (refSize == 0)
         {
-            NoteSlotProblem(sc, i, HTFBtnLabels[i], "too few bars on the reference chart - increase the data range or decrease Min Bars", WarningText);
+            // Data is still loading (GetChartBaseData will trigger a call when it is ready) or the chart is gone: the problem
+            // is shown only when it lasts (NoteSlotProblem holds a loading problem back for 10 s)
+            NoteSlotProblem(sc, i, HTFBtnLabels[i], "the reference chart has no data (still loading, or the chart was closed) - if this stays, switch the button off and on", WarningText, 0, LoadingProblemHoldSeconds);
             continue;
         }
 
-        // Intraday slot: the reference bar must be longer than the bar of this chart.
-        if (HTFIsIntraday[i] && sc.SecondsPerBar > 0 && HTFBarSeconds[i] <= sc.SecondsPerBar)
+        // --- Time zone: both charts must use the same one, otherwise the bars are matched at the wrong times and the line is shifted ---
+        // The open step sets the zone of the reference chart when it differs; this check tells when that did not work (a zone that
+        // Sierra cannot map, for example a custom one). The line is still drawn, only the warning shows.
+        SCString RefTimeZone = sc.GetChartTimeZone(refChartNum);
+        if (ThisTimeZone.CompareNoCase(RefTimeZone) != 0)
+            NoteSlotProblem(sc, i, HTFBtnLabels[i], "the time zone of the reference chart differs from this chart", ZoneWarningText, 1);
+        else
+            ClearSlotProblem(sc, i, 1);
+
+        // --- Helper study: without it the date range of the reference chart is not set (the line may be missing or cut) ---
+        // Reported only when the helper was added the full number of times, the last add is older than the hold time (a study just
+        // added is not found by name for a short time) and the lookup by name still finds nothing. The line is still drawn
+        // where the data allow it, so this has its own text (channel 2).
+        if (sc.Input[10].GetYesNo()
+            && sc.GetPersistentInt(90 + i) >= MaxStudyAddTries
+            && sc.GetPersistentInt(60 + i) == refChartNum
+            && (sc.CurrentSystemDateTime.GetAsDouble() - sc.GetPersistentSCDateTime(60 + i).GetAsDouble()) * 86400.0 >= StudyAddHoldSeconds
+            && sc.GetStudyIDByName(refChartNum, "MACDP Ref Range", 0) == 0)
+            NoteSlotProblem(sc, i, HTFBtnLabels[i], "the helper study MACDP Ref Range could not be added - switch the button off and on", RangeWarningText, 2);
+        else
+            ClearSlotProblem(sc, i, 2);
+
+        // The line shows reference bar - 1 and only from index Min Bars on, and the last reference bar is never used, so fewer
+        // than Min Bars + 2 reference bars can never draw anything. The text says how many bars there are and what limits them.
+        if (refSize < MinBars + 2)
         {
-            NoteSlotProblem(sc, i, HTFBtnLabels[i], "the HTF interval is not larger than the interval of this chart - check the HTF choice", WarningText);
+            SCString TooFewText;
+            if (HTFIsIntraday[i])
+                TooFewText.Format("too few bars on the reference chart (%d, needed %d) - decrease Min Bars HTF (this slot loads only about %d days of data)", refSize, MinBars + 2, RefDays);
+            else
+                TooFewText.Format("too few bars on the reference chart (%d, needed %d) - decrease Min Bars HTF", refSize, MinBars + 2);
+            NoteSlotProblem(sc, i, HTFBtnLabels[i], TooFewText.GetChars(), WarningText, 0, LoadingProblemHoldSeconds);
             continue;
         }
 
-        // More reference bars than bars on this chart is wrong only when the reference chart does not start
-        // earlier; one that starts earlier just covers a longer span (date range moved into the past).
-        if (refSize >= sc.ArraySize)
-        {
-            SCDateTimeArray RefTimes;
-            sc.GetChartDateTimeArray(refChartNum, RefTimes);
-            bool refStartsEarlier = (RefTimes.GetArraySize() > 0 && sc.ArraySize > 0 && RefTimes[0] < sc.BaseDateTimeIn[0]);
-            if (!refStartsEarlier)
-            {
-                NoteSlotProblem(sc, i, HTFBtnLabels[i], "the reference chart has more bars than this chart - check the HTF choice", WarningText);
-                continue;
-            }
-        }
+        // This chart has no bars yet (still loading): nothing to map, and the forward projection reads its last bar
+        if (sc.ArraySize == 0)
+            continue;
 
         // --- Predictor values: the MACDPredictor study on the reference chart (subgraph 0, one value per reference bar) ---
         // The array has the size of the reference chart and the same index as RefClose. Right after the study was added
@@ -529,7 +656,7 @@ SCSFExport scsf_MACDP_MultiTF2(SCStudyInterfaceRef sc)
             SCDateTime& predAddedAt = sc.GetPersistentSCDateTime(20 + i);     // time of the last add
             double secondsSinceAdd = (sc.CurrentSystemDateTime.GetAsDouble() - predAddedAt.GetAsDouble()) * 86400.0;
 
-            if (predAddedOnChart == refChartNum && secondsSinceAdd < 5.0)
+            if (predAddedOnChart == refChartNum && secondsSinceAdd < StudyAddHoldSeconds)
             {
                 predAddInProgress = true;
             }
@@ -537,16 +664,24 @@ SCSFExport scsf_MACDP_MultiTF2(SCStudyInterfaceRef sc)
             {
                 // A repeated add (the earlier add never became findable) counts as an error, the first one does not
                 bool isRetry = (predAddedOnChart == refChartNum);
+                int& predAddTries = sc.GetPersistentInt(30 + i);   // adds on this reference chart
+                if (!isRetry)
+                    predAddTries = 0;   // a new reference chart: count again
 
-                n_ACSIL::s_AddStudy AddPred;
-                AddPred.ChartNumber = refChartNum;
-                AddPred.StudyID = 0;
-                AddPred.CustomStudyFileAndFunctionName = "MACDPredictor.scsf_DiNapoliMACDP";
-                sc.AddStudyToChart(AddPred);   // the return value is a success flag, not the ID
-                predAddedOnChart = refChartNum;
-                predAddedAt = sc.CurrentSystemDateTime;
-                predID = sc.GetStudyIDByName(refChartNum, "DiNapoli MACD Predictor", 0);
-                predAddInProgress = !isRetry;
+                // After MaxStudyAddTries adds nothing is added any more; the warning text below stays
+                if (predAddTries < MaxStudyAddTries)
+                {
+                    n_ACSIL::s_AddStudy AddPred;
+                    AddPred.ChartNumber = refChartNum;
+                    AddPred.StudyID = 0;
+                    AddPred.CustomStudyFileAndFunctionName = "MACDPredictor.scsf_DiNapoliMACDP";
+                    sc.AddStudyToChart(AddPred);   // the return value is a success flag, not the ID
+                    predAddTries++;
+                    predAddedOnChart = refChartNum;
+                    predAddedAt = sc.CurrentSystemDateTime;
+                    predID = sc.GetStudyIDByName(refChartNum, "DiNapoli MACD Predictor", 0);
+                    predAddInProgress = !isRetry;
+                }
             }
         }
 
@@ -559,7 +694,14 @@ SCSFExport scsf_MACDP_MultiTF2(SCStudyInterfaceRef sc)
         if (!predReady)
         {
             if (!predAddInProgress)
-                NoteSlotProblem(sc, i, HTFBtnLabels[i], "the MACDPredictor study is missing on the reference chart or is not ready (check that MACDPredictor_64.dll is built)", WarningText);
+            {
+                // Two different causes, two texts: no study found (the DLL may be missing) and a study without values (still
+                // calculating, or switched off in the template of the reference chart)
+                if (predID <= 0)
+                    NoteSlotProblem(sc, i, HTFBtnLabels[i], "the MACDPredictor study is missing on the reference chart (check that MACDPredictor_64.dll is built, then switch the button off and on)", WarningText, 0, LoadingProblemHoldSeconds);
+                else
+                    NoteSlotProblem(sc, i, HTFBtnLabels[i], "the MACDPredictor study on the reference chart gives no values (still calculating, or switched off in the chart template - check its settings)", WarningText, 0, LoadingProblemHoldSeconds);
+            }
             continue;
         }
 
@@ -601,7 +743,6 @@ SCSFExport scsf_MACDP_MultiTF2(SCStudyInterfaceRef sc)
         {
             const int ProjMaxCols = sc.NumberOfForwardColumns - 1;   // Sierra's own studies extend the subgraph by NumberOfForwardColumns - 1
             int forwardBars = 0;
-            int ProjFirstOut = -1;    // first forward column outside the HTF bar; -1 = none within ProjMaxCols (the line is cut)
             int ProjContIdx = -1;     // the HTF bar that contains the last bar of this chart (the lookup of the mapping, D-14)
             int ProjTradingDay = 0;
             SCDateTime ProjEnd;       // intraday slots: nominal end of that HTF bar
@@ -649,10 +790,7 @@ SCSFExport scsf_MACDP_MultiTF2(SCStudyInterfaceRef sc)
                         }
 
                         if (!Inside)
-                        {
-                            ProjFirstOut = k;
-                            break;
-                        }
+                            break;   // the first forward column outside the HTF bar: the line is cut here
                         forwardBars++;
                     }
                 }
@@ -670,15 +808,33 @@ SCSFExport scsf_MACDP_MultiTF2(SCStudyInterfaceRef sc)
         sc.Subgraph[i].DrawStyle = DRAWSTYLE_LINE;
     }
 
-    // --- Warning text when a slot cannot draw its line (NoteSlotProblem holds a problem back for 5 s). Not on a full
-    // recalculation: the reference chart was just opened or reloaded then; the text is removed as soon as no slot has a problem. ---
-    if (WarningText.GetLength() == 0)
+    // --- Warning text when a slot cannot draw its line (NoteSlotProblem holds a problem back for 3 or 10 s, 0 s for the interval).
+    // Also on a full recalculation: a full recalculation removes the text that an earlier call drew, and with no ticks no later
+    // call would draw it again (a click on a slot that cannot draw showed the text and made it vanish). The text is removed as
+    // soon as no slot has a problem. ---
+    if (WarningText.GetLength() == 0 && ZoneWarningText.GetLength() == 0 && RangeWarningText.GetLength() == 0)
         ShowChartWarning(sc, "");
-    else if (!sc.IsFullRecalculation)
+    else
     {
         SCString FullWarning;
-        FullWarning.Format("MACDP Multi-TF - the line is not drawn:\n%s", WarningText.GetChars());
+        if (WarningText.GetLength() > 0)
+            FullWarning.Format("MACDP Multi-TF - the line is not drawn:\n%s", WarningText.GetChars());
+        if (ZoneWarningText.GetLength() > 0)
+            FullWarning.AppendFormat("%sMACDP Multi-TF - the line may be shifted in time:\n%s", FullWarning.GetLength() > 0 ? "\n" : "", ZoneWarningText.GetChars());
+        if (RangeWarningText.GetLength() > 0)
+            FullWarning.AppendFormat("%sMACDP Multi-TF - the date range of the reference chart is not set (the line may be missing or cut):\n%s", FullWarning.GetLength() > 0 ? "\n" : "", RangeWarningText.GetChars());
         ShowChartWarning(sc, FullWarning.GetChars());
+    }
+
+    // --- Remember the reference chart number of each slot in the hidden inputs 12-18 (read by STARTUP CLEANUP after a restart) ---
+    // Written only when it differs, and only after the cleanup has read the numbers of the earlier session.
+    if (CleanupDone != 0)
+    {
+        for (int i = 0; i < 7; i++)
+        {
+            if (sc.Input[12 + i].GetInt() != sc.GetPersistentInt(i))
+                sc.Input[12 + i].SetInt(sc.GetPersistentInt(i));
+        }
     }
 
     // --- UI UPDATE: button labels and states for all 7 slots ---
@@ -696,6 +852,10 @@ SCSFExport scsf_MACDP_MultiTF2(SCStudyInterfaceRef sc)
         // Colour and width are fixed (the user's table at the top of the function): forced here like the displacement
         sc.Subgraph[i].PrimaryColor = RGB(SGColorRGB[i][0], SGColorRGB[i][1], SGColorRGB[i][2]);
         sc.Subgraph[i].LineWidth    = SGLineWidth[i];
+
+        // A slot that is off draws nothing: forced here too, so a saved chart cannot bring back a visible line of an off slot
+        if (active == 0)
+            sc.Subgraph[i].DrawStyle = DRAWSTYLE_IGNORE;
 
         sc.SetCustomStudyControlBarButtonEnable(btn, active);
         sc.SetCustomStudyControlBarButtonText(btn, HTFBtnLabels[i]);
@@ -760,14 +920,6 @@ SCSFExport scsf_MACDP_RefRange(SCStudyInterfaceRef sc)
 
     if (InEffect)
     {
-        if (sc.IsFullRecalculation && sc.ArraySize > 0)
-        {
-            SCString InEffectMsg;
-            InEffectMsg.Format("MACDP RefRange chart %d: range in effect, bars %d, first %s, last %s", sc.ChartNumber, sc.ArraySize,
-                sc.DateTimeToString(sc.BaseDateTimeIn[0], FLAG_DT_COMPLETE_DATETIME).GetChars(),
-                sc.DateTimeToString(sc.BaseDateTimeIn[sc.ArraySize - 1], FLAG_DT_COMPLETE_DATETIME).GetChars());
-            sc.AddMessageToLog(InEffectMsg, 0);
-        }
         Reasserts = 0;
         return;
     }
@@ -778,16 +930,7 @@ SCSFExport scsf_MACDP_RefRange(SCStudyInterfaceRef sc)
         return;
     Reasserts++;
 
-    int OldMode = sc.LoadChartDataByDateRange;
-    int OldFrom = sc.ChartDataStartDate;
-    int OldTo   = sc.ChartDataEndDate;
-
     sc.LoadChartDataByDateRange = 1;
     sc.ChartDataStartDate = WantedFrom;
     sc.ChartDataEndDate   = WantedTo;
-
-    SCString SetMsg;
-    SetMsg.Format("MACDP RefRange chart %d: range requested from %d to %d (attempt %d, was mode %d from %d to %d)", sc.ChartNumber,
-        WantedFrom, WantedTo, Reasserts, OldMode, OldFrom, OldTo);
-    sc.AddMessageToLog(SetMsg, 0);
 }
