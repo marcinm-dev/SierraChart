@@ -2,9 +2,10 @@
 
 SCDLLName("MACDP_MultiTF2")
 
-// A red text in the middle of the chart (same look as in D1BarReplay): the MACDPredictor study is missing on a reference chart
-// or has not filled its array. The drawing number is kept in persistent 50. Show = false removes the text.
-static void ShowPredictorWarning(SCStudyInterfaceRef sc, bool Show)
+// A red text in the middle of the chart (same look as in D1BarReplay): a slot cannot draw its line (the MACDPredictor study is
+// missing on a reference chart or has not filled its array, too few bars, a wrong interval). The drawing number is kept in
+// persistent 50. An empty Text removes the text.
+static void ShowChartWarning(SCStudyInterfaceRef sc, const char* Text)
 {
     int& Line = sc.GetPersistentInt(50);
 
@@ -12,7 +13,7 @@ static void ShowPredictorWarning(SCStudyInterfaceRef sc, bool Show)
     if (Line != 0 && sc.ChartDrawingExists(sc.ChartNumber, Line) == 0)
         Line = 0;
 
-    if (!Show)
+    if (Text == NULL || Text[0] == '\0')
     {
         if (Line != 0)
         {
@@ -37,8 +38,7 @@ static void ShowPredictorWarning(SCStudyInterfaceRef sc, bool Show)
     Tool.FontBold = 1;
     Tool.FontSize = 16;
     Tool.FontFace = sc.GetChartTextFontFaceName();
-    Tool.Text = "MACDP Multi-TF - brak wskaznika MACDPredictor na wykresie referencyjnym albo jest niegotowy.\n"
-                "Sprawdz, czy MACDPredictor_64.dll jest zbudowany. Linia HTF nie jest rysowana";
+    Tool.Text = Text;
     Tool.DrawUnderneathMainGraph = 0;
 
     if (Line != 0)
@@ -48,31 +48,37 @@ static void ShowPredictorWarning(SCStudyInterfaceRef sc, bool Show)
         Line = Tool.LineNumber;
 }
 
-// DIAG (temporary): one log line with the studies that exist on a reference chart, found by trying the study IDs 1-60
-// (listing by index returned nothing on a reference chart, 2026-11-30 log). A new chart loads a template that may already
-// contain MACDPredictor, so this shows how many studies are named like the predictor. Tag says when the line was written.
-static void LogRefChartStudies(SCStudyInterfaceRef sc, const char* Tag, int Slot, int RefChartNum, int LookupID)
+// A slot that cannot draw its line: the problem is noted per slot. The first moments of a problem are normal (a button just
+// pressed, a reference chart still loading, the new bar of the HTF chart whose predictor value is not calculated yet), so it
+// is added to AllText (the text on the chart) and logged only after it has lasted 5 s. Persistent SCDateTime 40-46 = when the
+// problem started (0 = none), persistent int 70-76 = already logged in this problem.
+static void NoteSlotProblem(SCStudyInterfaceRef sc, int Slot, const char* SlotLabel, const char* Problem, SCString& AllText)
 {
-    SCString List;
-    int Found = 0;
-    int NamedLikePredictor = 0;
-    for (int StudyID = 1; StudyID <= 60; StudyID++)
-    {
-        SCString StudyName = sc.GetStudyNameFromChart(RefChartNum, StudyID);
-        if (StudyName.GetLength() == 0)
-            continue;
+    SCDateTime& Since = sc.GetPersistentSCDateTime(40 + Slot);
+    if (Since.GetAsDouble() == 0.0)
+        Since = sc.CurrentSystemDateTime;
 
-        Found++;
-        if (strstr(StudyName.GetChars(), "DiNapoli MACD Predictor") != NULL)
-            NamedLikePredictor++;
-        if (Found <= 20)   // a limit in case an unknown ID returns a name too
-            List.AppendFormat(" [%d '%s']", StudyID, StudyName.GetChars());
+    const double Seconds = (sc.CurrentSystemDateTime.GetAsDouble() - Since.GetAsDouble()) * 86400.0;
+    if (Seconds < 5.0)
+        return;
+
+    int& Logged = sc.GetPersistentInt(70 + Slot);
+    if (Logged == 0)
+    {
+        Logged = 1;
+        SCString Msg;
+        Msg.Format("MACDP Multi-TF %s: %s", SlotLabel, Problem);
+        sc.AddMessageToLog(Msg, 0);
     }
 
-    SCString Msg;
-    Msg.Format("MACDP DIAG studies %s slot %d: ref chart %d, lookup ID by name %d, IDs 1-60 with a name %d, named like the predictor %d:%s",
-        Tag, Slot, RefChartNum, LookupID, Found, NamedLikePredictor, List.GetChars());
-    sc.AddMessageToLog(Msg, 0);
+    AllText.AppendFormat("%s%s: %s", AllText.GetLength() > 0 ? "\n" : "", SlotLabel, Problem);
+}
+
+// The slot is fine (or switched off): forget its problem.
+static void ClearSlotProblem(SCStudyInterfaceRef sc, int Slot)
+{
+    sc.GetPersistentSCDateTime(40 + Slot) = 0.0;
+    sc.GetPersistentInt(70 + Slot) = 0;
 }
 
 // The key of the HTF period (trading day, trading week = date of its Monday, month, quarter) that a trading day belongs to.
@@ -94,19 +100,35 @@ static int HTFPeriodKey(int Slot, int TradingDay)
 SCSFExport scsf_MACDP_MultiTF2(SCStudyInterfaceRef sc)
 {
     // Sloty HTF: 0=Q1, 1=Monthly, 2=W1, 3=D1, 4=H4, 5=H1, 6=M20
-    // Subgraph[i]            = linia Predictor dla slotu i (widoczna na biezacym wykresie)
+    // Subgraph[i]            = the Predictor line of slot i (visible on the current chart)
     // The predictor values are NOT calculated here: each reference chart gets the MACDPredictor study (added by this study),
     // and this study reads its subgraph 0 (indexed by reference bar). The subgraph arrays (Arrays) are not used.
-    // PersistentInt(0..6)    = refChartNumber per slot
-    // PersistentInt(10..16)  = active state per slot (1=wlaczony, 0=wylaczony)
+    // PersistentInt(0..6)    = refChartNumber per slot (kept while the slot is off if its chart takes part in Bar Replay: closed later)
+    // PersistentInt(10..16)  = active state per slot (1=on, 0=off)
     // PersistentInt(20..26)  = reference chart number of the last MACDPredictor add per slot (0 = none)
     // PersistentSCDateTime(20..26) = time of that add (a second add is held back for 5 s)
-    // PersistentInt(50)      = number of the warning text drawing (predictor missing)
+    // PersistentInt(50)      = number of the warning text drawing (a slot cannot draw its line)
+    // PersistentInt(60..66)  = reference chart number of the last helper (MACDP Ref Range) add per slot (0 = none)
+    // PersistentSCDateTime(60..66) = time of that add (a second add is held back for 5 s)
+    // PersistentSCDateTime(40..46) = when a slot's problem started (0 = none); PersistentInt(70..76) = that problem is logged
+
+    // Line colour (R, G, B) and width of each slot. Set in SetDefaults and forced again on every call (see the end of the
+    // function), so a saved instance and the Settings dialog cannot change them.
+    static const int SGColorRGB[7][3] = {
+        { 192,  64,   0 },   // slot 0: Q1
+        {   0,   0, 255 },   // slot 1: M1
+        {   0, 192,   0 },   // slot 2: W1
+        {   0,   0,   0 },   // slot 3: D1
+        { 255,   0,   0 },   // slot 4: H4
+        { 255,   0, 255 },   // slot 5: H1
+        { 255, 128,   0 }    // slot 6: M20
+    };
+    static const int SGLineWidth[7] = { 6, 6, 6, 6, 5, 4, 3 };
 
     if (sc.SetDefaults)
     {
         sc.GraphName = "DiNapoli MACD Predictor Multi-TF Manager";
-        sc.AutoLoop = 0;           // Manual looping — wiele osobnych petli per HTF
+        sc.AutoLoop = 0;           // Manual looping: a separate loop per HTF
         sc.UpdateAlways = 0;
         sc.GraphRegion = 0;
 
@@ -114,23 +136,30 @@ SCSFExport scsf_MACDP_MultiTF2(SCStudyInterfaceRef sc)
         sc.DisplayStudyInputValues = 0;
         sc.GlobalDisplayStudySubgraphsNameAndValue = 1;
 
-        // 7 inputow na numery przyciskow (Q1→M20, numeracja od 6)
-        sc.Input[0].Name = "Przycisk Quarterly";   sc.Input[0].SetInt(6);
-        sc.Input[1].Name = "Przycisk Monthly";     sc.Input[1].SetInt(7);
-        sc.Input[2].Name = "Przycisk Weekly";      sc.Input[2].SetInt(8);
-        sc.Input[3].Name = "Przycisk Daily";       sc.Input[3].SetInt(9);
-        sc.Input[4].Name = "Przycisk H4";          sc.Input[4].SetInt(10);
-        sc.Input[5].Name = "Przycisk H1";          sc.Input[5].SetInt(11);
-        sc.Input[6].Name = "Przycisk M20";         sc.Input[6].SetInt(12);
+        // 7 inputs for the button numbers (Q1 to M20, numbering from 6)
+        sc.Input[0].Name = "Button Quarterly";     sc.Input[0].SetInt(6);
+        sc.Input[1].Name = "Button Monthly";       sc.Input[1].SetInt(7);
+        sc.Input[2].Name = "Button Weekly";        sc.Input[2].SetInt(8);
+        sc.Input[3].Name = "Button Daily";         sc.Input[3].SetInt(9);
+        sc.Input[4].Name = "Button H4";            sc.Input[4].SetInt(10);
+        sc.Input[5].Name = "Button H1";            sc.Input[5].SetInt(11);
+        sc.Input[6].Name = "Button M20";           sc.Input[6].SetInt(12);
+        for (int i = 0; i < 7; i++)
+            sc.Input[i].SetIntLimits(1, 150);   // a Control Bar button number (0 would match every call without a button event)
         sc.Input[7].Name = "Min Bars HTF";         sc.Input[7].SetInt(100);
-        sc.Input[8].Name = "Ukryj wykresy referencyjne (HideNewChart)";
-        sc.Input[8].SetYesNo(1);   // domyslnie ukryte
-        sc.Input[9].Name = "Projekcja do konca baru HTF";  // ← ZMIANA
-        sc.Input[9].SetYesNo(1);   // domyslnie wlaczona
-        sc.Input[10].Name = "Zakres referencji przez wskaznik pomocniczy (wszystkie przyciski)";
+        sc.Input[8].Name = "Hide reference charts (HideNewChart)";
+        sc.Input[8].SetYesNo(1);   // hidden by default
+        sc.Input[9].Name = "Projection to the end of the HTF bar";  // ← ZMIANA
+        sc.Input[9].SetYesNo(1);   // on by default
+        // Input 10 (the helper study sets the date range of the reference chart) has no Name: it is hidden in the settings
+        // window but still read by the code. It stays Yes; without it moving the date back, Bar Replay and Q1 do not work.
+        sc.ProcessStudyUnsetInputs = 1;   // input 10 is unnamed and input 11 after it is named
         sc.Input[10].SetYesNo(1);  // stage 1 test: yes = the helper study sets the date range of the reference chart
+        sc.Input[11].Name = "Continuous chart for Q1 M1 W1 (Date Rule Rollover)";
+        sc.Input[11].SetCustomInputStrings("Same as main chart;Yes;No");
+        sc.Input[11].SetCustomInputIndex(0);   // 0 = same as the main chart (the behaviour before this input existed)
 
-        sc.NumberOfForwardColumns = 100;  // ← ZMIANA: rezerwuje 100 forward bars (~33h na M20)
+        sc.NumberOfForwardColumns = 100;  // ← ZMIANA: reserves 100 forward bars (~33 h on M20)
 
         const char* SGNames[7] = {
             "MACDP Q1", "MACDP M1", "MACDP W1", "MACDP D1",
@@ -140,10 +169,10 @@ SCSFExport scsf_MACDP_MultiTF2(SCStudyInterfaceRef sc)
         for (int i = 0; i < 7; i++)
         {
             sc.Subgraph[i].Name        = SGNames[i];
-            sc.Subgraph[i].DrawStyle   = DRAWSTYLE_IGNORE;    // ukryty dopoki przycisk nie wcisniety
-            sc.Subgraph[i].PrimaryColor = RGB(255, 165, 0);   // domyslny kolor — uzytkownik zmieni pozniej
-            sc.Subgraph[i].LineWidth   = 1;
-            sc.Subgraph[i].GraphicalDisplacement = 0;  // ← ZMIANA: shift HTF realizowany ręcznie w danych (refIdx-1), nie przez SC
+            sc.Subgraph[i].DrawStyle   = DRAWSTYLE_IGNORE;    // hidden until the button is pressed
+            sc.Subgraph[i].PrimaryColor = RGB(SGColorRGB[i][0], SGColorRGB[i][1], SGColorRGB[i][2]);
+            sc.Subgraph[i].LineWidth   = SGLineWidth[i];
+            sc.Subgraph[i].GraphicalDisplacement = 0;  // ← ZMIANA: the HTF shift is done by hand in the data (refIdx-1), not by Sierra
             sc.Subgraph[i].DisplayNameValueInDataLine    = 0;
             sc.Subgraph[i].DisplayNameValueInWindowsFlags = 1;
             sc.Subgraph[i].IncludeInSpreadsheet  = 0;         // Spreadsheet Guard
@@ -154,7 +183,7 @@ SCSFExport scsf_MACDP_MultiTF2(SCStudyInterfaceRef sc)
         return;
     }
 
-    // Wymuszamy NumberOfForwardColumns dla istniejacych instancji (SetDefaults nie nadpisuje zapisanych)  // ← ZMIANA
+    // Force NumberOfForwardColumns for existing instances (SetDefaults does not overwrite the saved settings)  // ← ZMIANA
     if (sc.NumberOfForwardColumns < 100)
         sc.NumberOfForwardColumns = 100;
 
@@ -163,7 +192,7 @@ SCSFExport scsf_MACDP_MultiTF2(SCStudyInterfaceRef sc)
     for (int i = 0; i < 7; i++)
         sc.Subgraph[i].ExtendedArrayElementsToGraph = sc.NumberOfForwardColumns - 1;
 
-    // --- CLEANUP: zamknij wszystkie ref wykresy przy usuwaniu wskaznika z wykresu ---
+    // --- CLEANUP: close all reference charts when the study is removed from the chart ---
     if (sc.LastCallToFunction)
     {
         for (int i = 0; i < 7; i++)
@@ -175,12 +204,14 @@ SCSFExport scsf_MACDP_MultiTF2(SCStudyInterfaceRef sc)
                 refNum = 0;
             }
             sc.GetPersistentInt(20 + i) = 0;
+            sc.GetPersistentInt(60 + i) = 0;
+            ClearSlotProblem(sc, i);
         }
-        ShowPredictorWarning(sc, false);
+        ShowChartWarning(sc, "");
         return;
     }
 
-    // --- STALE PARAMETRY HTF (wspolne dla wszystkich instancji, const = bezpieczne) ---
+    // --- FIXED HTF PARAMETERS (shared by all instances, const = safe) ---
     static const int HTFIsIntraday[7] = {0, 0, 0, 0, 1, 1, 1};
 
     static const int HTFBarPeriod[7]  = {
@@ -188,23 +219,23 @@ SCSFExport scsf_MACDP_MultiTF2(SCStudyInterfaceRef sc)
         HISTORICAL_CHART_PERIOD_MONTHLY,    // slot 1: Monthly
         HISTORICAL_CHART_PERIOD_WEEKLY,     // slot 2: W1
         HISTORICAL_CHART_PERIOD_DAYS,       // slot 3: D1
-        0, 0, 0                             // slot 4-6: intraday (nieuzywane)
+        0, 0, 0                             // slot 4-6: intraday (unused)
     };
 
     static const int HTFBarSeconds[7] = {
-        0, 0, 0, 0,     // slot 0-3: daily (nieuzywane)
+        0, 0, 0, 0,     // slot 0-3: daily (unused)
         240 * 60,        // slot 4: H4
         60  * 60,        // slot 5: H1
         20  * 60         // slot 6: M20
     };
 
-    // Przyblizone sekundy sesji tradingowej per 1 bar HTF (do forward projection)
-    // Daily: 1 sesja US = 6.5h = 23400s; tygodniowe/miesieczne/kwartalne = wielokrotnosc
+    // Approximate trading-session seconds per 1 HTF bar (for the forward projection)
+    // Daily: 1 US session = 6.5 h = 23400 s; weekly/monthly/quarterly = multiples
     static const int HTFApproxTradingSeconds[7] = {
-        63 * 23400,   // slot 0: Q1      (~63 sesje)
-        21 * 23400,   // slot 1: Monthly (~21 sesji)
-         5 * 23400,   // slot 2: W1      (~5 sesji)
-             23400,   // slot 3: D1      (1 sesja)
+        63 * 23400,   // slot 0: Q1      (~63 sessions)
+        21 * 23400,   // slot 1: Monthly (~21 sessions)
+         5 * 23400,   // slot 2: W1      (~5 sessions)
+             23400,   // slot 3: D1      (1 session)
          240 * 60,    // slot 4: H4
           60 * 60,    // slot 5: H1
           20 * 60     // slot 6: M20
@@ -231,11 +262,11 @@ SCSFExport scsf_MACDP_MultiTF2(SCStudyInterfaceRef sc)
 
     int MinBars = sc.Input[7].GetInt();
 
-    // --- WYKRYWANIE ZDARZENIA PRZYCISKU ---
-    // sc.MenuEventID == numer przycisku ktory zostal wcisniety
+    // --- BUTTON EVENT DETECTION ---
+    // sc.MenuEventID == the number of the button that was pressed
     for (int i = 0; i < 7; i++)
     {
-        if (sc.MenuEventID != sc.Input[i].GetInt()) continue;
+        if (sc.MenuEventID == 0 || sc.MenuEventID != sc.Input[i].GetInt()) continue;
 
         int& active      = sc.GetPersistentInt(10 + i);
         int& refChartNum = sc.GetPersistentInt(i);
@@ -244,36 +275,64 @@ SCSFExport scsf_MACDP_MultiTF2(SCStudyInterfaceRef sc)
 
         if (active == 1)
         {
-            // Wlaczenie: zaplanuj otwarcie ref wykresu i pelne przeliczenie
+            // Switched on: schedule opening the reference chart and a full recalculation
             sc.FlagFullRecalculate = 1;
         }
         else
         {
-            // Wylaczenie: zamknij ref wykres, natychmiast ukryj linie
+            // Switched off: close the reference chart, hide the line at once
             if (refChartNum != 0)
             {
-                sc.CloseChart(refChartNum);
-                refChartNum = 0;
+                // A reference chart that takes part in Bar Replay (replay of all charts in the chartbook) is NOT closed now:
+                // closing it closes the Replay Chart window. It stays open, hidden, and is closed below once the replay has stopped.
+                const int refReplayStatus = sc.GetReplayStatusFromChart(refChartNum);
+                if (refReplayStatus != REPLAY_RUNNING && refReplayStatus != REPLAY_PAUSED)
+                {
+                    sc.CloseChart(refChartNum);
+                    refChartNum = 0;
+                }
             }
-            sc.GetPersistentInt(20 + i) = 0;   // forget the predictor add of the closed reference chart
-            for (int k = 0; k < sc.NumberOfForwardColumns; k++)  // ← ZMIANA: czysci forward positions
+            if (refChartNum == 0)
+            {
+                sc.GetPersistentInt(20 + i) = 0;   // forget the predictor add of the closed reference chart
+                sc.GetPersistentInt(60 + i) = 0;   // forget the helper add of the closed reference chart
+            }
+            ClearSlotProblem(sc, i);
+            for (int k = 0; k < sc.NumberOfForwardColumns; k++)  // ← ZMIANA: clears the forward positions
                 sc.Subgraph[i][sc.ArraySize + k] = 0;
             sc.Subgraph[i].DrawStyle = DRAWSTYLE_IGNORE;
         }
-        break;   // tylko jeden przycisk pasuje na raz
+        break;   // only one button matches at a time
     }
 
-    // --- OTWIERANIE REF WYKRESOW DLA AKTYWNYCH SLOTOW (tylko przy pelnym przeliczeniu) ---
+    // --- DEFERRED CLOSE: a slot that was switched off during Bar Replay still has its reference chart open ---
+    // (slot not active, chart number kept). The chart is closed here as soon as it no longer takes part in the replay.
+    // Switching the slot on again before that reuses the open chart (the open step below passes its number as PriorChartNumber).
+    for (int i = 0; i < 7; i++)
+    {
+        int& pendingRefChartNum = sc.GetPersistentInt(i);
+        if (sc.GetPersistentInt(10 + i) != 0 || pendingRefChartNum == 0) continue;   // slot active, or no chart left open
+
+        const int pendingReplayStatus = sc.GetReplayStatusFromChart(pendingRefChartNum);
+        if (pendingReplayStatus == REPLAY_RUNNING || pendingReplayStatus == REPLAY_PAUSED) continue;   // still in the replay
+
+        sc.CloseChart(pendingRefChartNum);
+        pendingRefChartNum = 0;
+        sc.GetPersistentInt(20 + i) = 0;   // forget the predictor add of the closed reference chart
+        sc.GetPersistentInt(60 + i) = 0;   // forget the helper add of the closed reference chart
+    }
+
+    // --- OPEN REFERENCE CHARTS FOR ACTIVE SLOTS (only on a full recalculation) ---
     if (sc.IsFullRecalculation)
     {
         for (int i = 0; i < 7; i++)
         {
-            if (sc.GetPersistentInt(10 + i) == 0) continue;   // slot nieaktywny
+            if (sc.GetPersistentInt(10 + i) == 0) continue;   // slot not active
 
             int& refChartNum = sc.GetPersistentInt(i);
 
             s_ACSOpenChartParameters params;
-            params.PriorChartNumber = refChartNum;             // reuse jesli juz otwarty
+            params.PriorChartNumber = refChartNum;             // reuse if already open
             // --- Never reuse a chart that the user opened himself ---
             // Without this flag, Sierra may hand back an already open chart with the same symbol and interval (a chart the user
             // works on, with his drawings), and switching the button OFF would then close it. A chart opened by this study
@@ -283,7 +342,18 @@ SCSFExport scsf_MACDP_MultiTF2(SCStudyInterfaceRef sc)
             // --- Match the data symbol and the continuous futures option of this chart ---
             // Without the option the reference chart is a single-contract chart with a short history.
             params.Symbol   = sc.Symbol;
-            params.ContinuousFuturesContractOption = sc.ContinuousFuturesContractOption;
+            // Q1, Monthly and W1 (slots 0-2) can be forced to a continuous contract (date rule rollover, not back adjusted) or
+            // to a single contract by input 11; index 0 = copy the option of this chart. Other slots always copy it.
+            int refContinuousOption = sc.ContinuousFuturesContractOption;
+            if (i <= 2)
+            {
+                const unsigned int ContinuousMode = sc.Input[11].GetIndex();
+                if (ContinuousMode == 1)
+                    refContinuousOption = CFCO_DATE_RULE_ROLLOVER;
+                else if (ContinuousMode == 2)
+                    refContinuousOption = CFCO_NONE;
+            }
+            params.ContinuousFuturesContractOption = refContinuousOption;
             params.DaysToLoad = 0;
             params.HideNewChart = sc.Input[8].GetYesNo();
             params.UpdatePriorChartNumberParametersToMatch = 1;
@@ -339,7 +409,15 @@ SCSFExport scsf_MACDP_MultiTF2(SCStudyInterfaceRef sc)
             if (refChartNum != 0 && sc.Input[10].GetYesNo() && sc.ArraySize > 0)
             {
                 int workerID = sc.GetStudyIDByName(refChartNum, "MACDP Ref Range", 0);
-                if (workerID == 0)
+
+                // A study that was just added is not found by name for a short time (the predictor: about 0.3 s), and a second full
+                // recalculation in that time added a second helper (log 2026-12-01 06:21). A second add is held back for 5 s.
+                int& helperAddedOnChart = sc.GetPersistentInt(60 + i);                 // reference chart number of the last add
+                SCDateTime& helperAddedAt = sc.GetPersistentSCDateTime(60 + i);       // time of the last add
+                const bool helperAddHeld = (helperAddedOnChart == refChartNum
+                    && (sc.CurrentSystemDateTime.GetAsDouble() - helperAddedAt.GetAsDouble()) * 86400.0 < 5.0);
+
+                if (workerID == 0 && !helperAddHeld)
                 {
                     n_ACSIL::s_AddStudy AddStudy;
                     AddStudy.ChartNumber = refChartNum;
@@ -348,12 +426,10 @@ SCSFExport scsf_MACDP_MultiTF2(SCStudyInterfaceRef sc)
                     // The return value is a success flag, not the study ID (the log showed 1 while the real IDs were 2 and 25),
                     // so the ID is looked up by name. A study just added may not be found yet: the next full recalculation
                     // (tagged when the reference chart finishes loading) finds it.
-                    int AddResult = sc.AddStudyToChart(AddStudy);
+                    sc.AddStudyToChart(AddStudy);
+                    helperAddedOnChart = refChartNum;
+                    helperAddedAt = sc.CurrentSystemDateTime;
                     workerID = sc.GetStudyIDByName(refChartNum, "MACDP Ref Range", 0);
-
-                    SCString AddMsg;
-                    AddMsg.Format("MACDP DIAG slot %d: ref chart %d, AddStudyToChart returned %d, worker ID by name %d", i, refChartNum, AddResult, workerID);
-                    sc.AddMessageToLog(AddMsg, 0);
                 }
 
                 if (workerID > 0)
@@ -379,14 +455,9 @@ SCSFExport scsf_MACDP_MultiTF2(SCStudyInterfaceRef sc)
 
                     if (curUse != 1 || curFrom != refFromDate || curTo != refToDate)
                     {
-                        int r0 = sc.SetChartStudyInputInt(refChartNum, workerID, 0, 1);
-                        int r1 = sc.SetChartStudyInputInt(refChartNum, workerID, 1, refFromDate);
-                        int r2 = sc.SetChartStudyInputInt(refChartNum, workerID, 2, refToDate);
-
-                        SCString SetMsg;
-                        SetMsg.Format("MACDP DIAG slot %d: worker %d inputs set from %d to %d (was %d/%d/%d, results %d/%d/%d)",
-                            i, workerID, refFromDate, refToDate, curUse, curFrom, curTo, r0, r1, r2);
-                        sc.AddMessageToLog(SetMsg, 0);
+                        sc.SetChartStudyInputInt(refChartNum, workerID, 0, 1);
+                        sc.SetChartStudyInputInt(refChartNum, workerID, 1, refFromDate);
+                        sc.SetChartStudyInputInt(refChartNum, workerID, 2, refToDate);
                     }
                 }
             }
@@ -397,8 +468,8 @@ SCSFExport scsf_MACDP_MultiTF2(SCStudyInterfaceRef sc)
         }
     }
 
-    // --- MAPOWANIE DLA KAZDEGO AKTYWNEGO SLOTA (wartosci predyktora czyta z MACDPredictora na wykresie ref) ---
-    bool anyPredictorMissing = false;   // set when a slot has no usable MACDPredictor array on its reference chart
+    // --- MAPPING FOR EACH ACTIVE SLOT (the predictor values are read from MACDPredictor on the reference chart) ---
+    SCString WarningText;   // one line per slot that cannot draw its line for longer than 5 s (NoteSlotProblem)
     for (int i = 0; i < 7; i++)
     {
         int& active      = sc.GetPersistentInt(10 + i);
@@ -407,43 +478,23 @@ SCSFExport scsf_MACDP_MultiTF2(SCStudyInterfaceRef sc)
         if (active == 0 || refChartNum == 0) continue;
 
         SCGraphData RefData;
-        sc.GetChartBaseData(refChartNum, RefData);   // auto-trigger gdy ref wykres skonczy ladowanie
+        sc.GetChartBaseData(refChartNum, RefData);   // auto-trigger when the reference chart finishes loading
         SCFloatArrayRef RefClose = RefData[SC_LAST];
         int refSize = RefClose.GetArraySize();
 
         // Guard conditions
-        if (refSize == 0) continue;   // dane sie laduja — GetChartBaseData wywoła auto-trigger
-
-        // DIAG (temporary, daily slots): once per full recalculation, which reference bar the last bar of this chart maps to
-        if (sc.IsFullRecalculation && !HTFIsIntraday[i] && sc.ArraySize > 0)
-        {
-            SCDateTimeArray DiagRefTimes;
-            sc.GetChartDateTimeArray(refChartNum, DiagRefTimes);
-            int DiagMatch = sc.GetNearestMatchForDateTimeIndex(refChartNum, sc.ArraySize - 1);
-            if (DiagRefTimes.GetArraySize() > 0 && DiagMatch >= 0 && DiagMatch < DiagRefTimes.GetArraySize())
-            {
-                SCString DiagMsg;
-                DiagMsg.Format("MACDP DIAG daily slot %d: ref bars %d, ref first %s, ref last %s, this chart last bar %s -> ref index %d = %s",
-                    i, refSize,
-                    sc.DateTimeToString(DiagRefTimes[0], FLAG_DT_COMPLETE_DATETIME).GetChars(),
-                    sc.DateTimeToString(DiagRefTimes[DiagRefTimes.GetArraySize() - 1], FLAG_DT_COMPLETE_DATETIME).GetChars(),
-                    sc.DateTimeToString(sc.BaseDateTimeIn[sc.ArraySize - 1], FLAG_DT_COMPLETE_DATETIME).GetChars(),
-                    DiagMatch,
-                    sc.DateTimeToString(DiagRefTimes[DiagMatch], FLAG_DT_COMPLETE_DATETIME).GetChars());
-                sc.AddMessageToLog(DiagMsg, 0);
-            }
-        }
+        if (refSize == 0) continue;   // data is still loading: GetChartBaseData will trigger a call when it is ready
 
         if (refSize < MinBars)
         {
-            sc.AddMessageToLog("MACDP_MultiTF2: za malo barow HTF — zwieksz zakres danych lub zmniejsz Min Bars.", 0);
+            NoteSlotProblem(sc, i, HTFBtnLabels[i], "too few bars on the reference chart - increase the data range or decrease Min Bars", WarningText);
             continue;
         }
 
         // Intraday slot: the reference bar must be longer than the bar of this chart.
         if (HTFIsIntraday[i] && sc.SecondsPerBar > 0 && HTFBarSeconds[i] <= sc.SecondsPerBar)
         {
-            sc.AddMessageToLog("MACDP_MultiTF2: interwal HTF nie jest wiekszy niz interwal biezacego wykresu - sprawdz dobor HTF.", 0);
+            NoteSlotProblem(sc, i, HTFBtnLabels[i], "the HTF interval is not larger than the interval of this chart - check the HTF choice", WarningText);
             continue;
         }
 
@@ -456,7 +507,7 @@ SCSFExport scsf_MACDP_MultiTF2(SCStudyInterfaceRef sc)
             bool refStartsEarlier = (RefTimes.GetArraySize() > 0 && sc.ArraySize > 0 && RefTimes[0] < sc.BaseDateTimeIn[0]);
             if (!refStartsEarlier)
             {
-                sc.AddMessageToLog("MACDP_MultiTF2: ref chart ma wiecej barow niz biezacy — sprawdz dobor HTF.", 0);
+                NoteSlotProblem(sc, i, HTFBtnLabels[i], "the reference chart has more bars than this chart - check the HTF choice", WarningText);
                 continue;
             }
         }
@@ -467,10 +518,6 @@ SCSFExport scsf_MACDP_MultiTF2(SCStudyInterfaceRef sc)
         // is shown when this lasts (see after the loop).
         int predID = sc.GetStudyIDByName(refChartNum, "DiNapoli MACD Predictor", 0);
         bool predAddInProgress = false;   // the study was just added (or an add is waiting to become findable): not an error yet
-
-        // DIAG (temporary): once per full recalculation, which studies the reference chart holds (a template may have put MACDPredictor there)
-        if (sc.IsFullRecalculation)
-            LogRefChartStudies(sc, "slot loop", i, refChartNum, predID);
 
         // --- Check first, add only when the study is not on the reference chart ---
         // This point is reached only when the reference chart has data and passed the guards above, so the template of a new chart
@@ -485,13 +532,6 @@ SCSFExport scsf_MACDP_MultiTF2(SCStudyInterfaceRef sc)
             if (predAddedOnChart == refChartNum && secondsSinceAdd < 5.0)
             {
                 predAddInProgress = true;
-                if (sc.IsFullRecalculation)   // DIAG (temporary)
-                {
-                    SCString SkipMsg;
-                    SkipMsg.Format("MACDP DIAG predictor slot %d: ref chart %d, not found by name, add skipped: the last add was %.0f ms ago",
-                        i, refChartNum, secondsSinceAdd * 1000.0);
-                    sc.AddMessageToLog(SkipMsg, 0);
-                }
             }
             else
             {
@@ -502,17 +542,11 @@ SCSFExport scsf_MACDP_MultiTF2(SCStudyInterfaceRef sc)
                 AddPred.ChartNumber = refChartNum;
                 AddPred.StudyID = 0;
                 AddPred.CustomStudyFileAndFunctionName = "MACDPredictor.scsf_DiNapoliMACDP";
-                int AddPredResult = sc.AddStudyToChart(AddPred);   // the return value is a success flag, not the ID
+                sc.AddStudyToChart(AddPred);   // the return value is a success flag, not the ID
                 predAddedOnChart = refChartNum;
                 predAddedAt = sc.CurrentSystemDateTime;
                 predID = sc.GetStudyIDByName(refChartNum, "DiNapoli MACD Predictor", 0);
                 predAddInProgress = !isRetry;
-
-                SCString AddPredMsg;   // DIAG (temporary)
-                AddPredMsg.Format("MACDP DIAG predictor slot %d: ref chart %d, ref bars %d, full recalc %d, not found by name -> AddStudyToChart returned %d, retry %d, ID by name now %d",
-                    i, refChartNum, refSize, sc.IsFullRecalculation ? 1 : 0, AddPredResult, isRetry ? 1 : 0, predID);
-                sc.AddMessageToLog(AddPredMsg, 0);
-                LogRefChartStudies(sc, "after add", i, refChartNum, predID);   // DIAG (temporary)
             }
         }
 
@@ -525,31 +559,13 @@ SCSFExport scsf_MACDP_MultiTF2(SCStudyInterfaceRef sc)
         if (!predReady)
         {
             if (!predAddInProgress)
-                anyPredictorMissing = true;
+                NoteSlotProblem(sc, i, HTFBtnLabels[i], "the MACDPredictor study is missing on the reference chart or is not ready (check that MACDPredictor_64.dll is built)", WarningText);
             continue;
         }
 
-        // Petla mapowania: kazdy bar biezacego wykresu → najblizszy bar ref wykresu
-        // Efekt "schodkow" wynika automatycznie — ta sama wartosc D1 dla wielu barow H4
+        // Mapping loop: each bar of the current chart -> the corresponding bar of the reference chart
+        // The "steps" come out automatically: the same D1 value for many H4 bars
         int mapFrom = sc.IsFullRecalculation ? 0 : sc.UpdateStartIndex;
-
-        // DIAG (temporary): once per full recalculation, the last 120 bars of this chart: where the reference bar changes,
-        // for the match that is used and for a comparison match (intraday slots: the nearest match; daily slots: the match
-        // by the time of the bar), with the start and end of the reference bar and, for daily slots, the trading day
-        SCDateTimeArray MapDiagTimes;
-        const int MapDiagFromBar = max(0, sc.ArraySize - 120);
-        int MapDiagPrevContaining = -999;
-        int MapDiagPrevNearest = -999;
-        if (sc.IsFullRecalculation && sc.ArraySize > 0)
-        {
-            sc.GetChartDateTimeArray(refChartNum, MapDiagTimes);
-
-            SCString MapZoneMsg;
-            MapZoneMsg.Format("MACDP DIAG map slot %d: this chart zone %s, ref chart %d zone %s, seconds per bar %d, ref bars %d",
-                i, sc.GetChartTimeZone(sc.ChartNumber).GetChars(), refChartNum, sc.GetChartTimeZone(refChartNum).GetChars(),
-                sc.SecondsPerBar, refSize);
-            sc.AddMessageToLog(MapZoneMsg, 0);
-        }
 
         for (int j = mapFrom; j < sc.ArraySize; j++)
         {
@@ -568,41 +584,19 @@ SCSFExport scsf_MACDP_MultiTF2(SCStudyInterfaceRef sc)
                 MapTradingDay = sc.GetTradingDayDateForChartNumber(sc.ChartNumber, sc.BaseDateTimeIn[j]);  // ← ZMIANA
                 refIdx = sc.GetContainingIndexForSCDateTime(refChartNum, SCDateTime(MapTradingDay, 0));
             }
-            int displayIdx = refIdx - 1;  // ← ZMIANA: shift o 1 bar HTF (jak GraphicalDisplacement=1, ale w skali HTF)
+            int displayIdx = refIdx - 1;  // ← ZMIANA: shift by 1 HTF bar (like GraphicalDisplacement=1, but on the HTF scale)
 
             sc.Subgraph[i][j] = (displayIdx >= MinBars && displayIdx < predSize) ? PredArr[displayIdx] : 0;
-
-            if (sc.IsFullRecalculation && j >= MapDiagFromBar)
-            {
-                int MapDiagNearest = HTFIsIntraday[i] ? sc.GetNearestMatchForDateTimeIndex(refChartNum, j) : sc.GetContainingIndexForDateTimeIndex(refChartNum, j);
-                if (refIdx != MapDiagPrevContaining || MapDiagNearest != MapDiagPrevNearest)
-                {
-                    int RefCount = MapDiagTimes.GetArraySize();
-                    SCString ContStart = (refIdx >= 0 && refIdx < RefCount) ? sc.DateTimeToString(MapDiagTimes[refIdx], FLAG_DT_COMPLETE_DATETIME) : SCString("-");
-                    SCString ContEnd   = (refIdx >= 0 && refIdx < RefCount) ? sc.DateTimeToString(sc.GetEndingDateTimeForBarIndexFromChart(refChartNum, refIdx), FLAG_DT_COMPLETE_DATETIME) : SCString("-");
-                    SCString NearStart = (MapDiagNearest >= 0 && MapDiagNearest < RefCount) ? sc.DateTimeToString(MapDiagTimes[MapDiagNearest], FLAG_DT_COMPLETE_DATETIME) : SCString("-");
-
-                    SCString MapDiagMsg;
-                    SCString DayText = HTFIsIntraday[i] ? SCString("-") : sc.DateTimeToString(SCDateTime(MapTradingDay, 0), FLAG_DT_COMPLETE_DATE);
-                    MapDiagMsg.Format("MACDP DIAG map slot %d: bar %d at %s, trading day %s -> used %d [%s .. %s], %s %d [%s]",
-                        i, j, sc.DateTimeToString(sc.BaseDateTimeIn[j], FLAG_DT_COMPLETE_DATETIME).GetChars(), DayText.GetChars(),
-                        refIdx, ContStart.GetChars(), ContEnd.GetChars(),
-                        HTFIsIntraday[i] ? "nearest" : "by bar time", MapDiagNearest, NearStart.GetChars());
-                    sc.AddMessageToLog(MapDiagMsg, 0);
-                }
-                MapDiagPrevContaining = refIdx;
-                MapDiagPrevNearest = MapDiagNearest;
-            }
         }
 
         // Forward projection: the line over the CURRENT HTF bar (the one that contains the last bar of this chart) continues,
         // with the same value, to the end of that HTF bar. The value of the next HTF bar is not drawn.
         // Only the forward columns of this chart are written (NumberOfForwardColumns + ExtendedArrayElementsToGraph).
-        // The end is found from the times of the forward columns (sc.BaseDateTimeIn beyond ArraySize). In the DIAG log they
-        // skip the daily break (17:00-18:00) but not the weekend, so a column does not mean an open market:
+        // The end is found from the times of the forward columns (sc.BaseDateTimeIn beyond ArraySize). They skip the
+        // daily break (17:00-18:00) but not the weekend, so a column does not mean an open market:
         //   intraday slots: the column time is before the nominal end of the HTF bar (its start + its length); the end time that
         //     Sierra reports for the live bar is only the time of its last tick (06:07 for an H4 bar that started at 06:00)
-        //   daily slots: the trading day of the column is a weekday and lies in the same trading day, trading week, month or
+        //   daily slots: the trading day of the column (a weekday for W1 and D1 only) lies in the same trading day, trading week, month or
         //     quarter as the last bar (a daily reference bar starts and ends at 00:00 of its date, so its end time is useless)
         {
             const int ProjMaxCols = sc.NumberOfForwardColumns - 1;   // Sierra's own studies extend the subgraph by NumberOfForwardColumns - 1
@@ -649,7 +643,9 @@ SCSFExport scsf_MACDP_MultiTF2(SCStudyInterfaceRef sc)
                         else
                         {
                             const int ColDay = sc.GetTradingDayDateForChartNumber(sc.ChartNumber, ColTime);
-                            Inside = (SCDateTime(ColDay, 0).GetDayOfWeekMondayBased() <= 4 && HTFPeriodKey(i, ColDay) == ProjLastKey);
+                            // The weekday test applies to W1 and D1 only: Q1 and Monthly go on through a weekend inside the period
+                            const bool WeekdayRequired = (i == 2 || i == 3);
+                            Inside = ((!WeekdayRequired || SCDateTime(ColDay, 0).GetDayOfWeekMondayBased() <= 4) && HTFPeriodKey(i, ColDay) == ProjLastKey);
                         }
 
                         if (!Inside)
@@ -667,92 +663,39 @@ SCSFExport scsf_MACDP_MultiTF2(SCStudyInterfaceRef sc)
                 sc.Subgraph[i][sc.ArraySize + k] = projVal;
             for (int k = forwardBars; k < ProjMaxCols; k++)
                 sc.Subgraph[i][sc.ArraySize + k] = 0;   // stop the line after the projection and clear what an earlier call left
-
-            // DIAG (temporary): logged at a full recalculation and when ArraySize, the reference bar count, the HTF bar of the
-            // last bar or forwardBars change (not on every tick). Nothing here changes what is drawn.
-            if (sc.ArraySize > 0 && ProjMaxCols > 0)
-            {
-                unsigned int DiagHash = (unsigned int)sc.ArraySize;
-                DiagHash = DiagHash * 31u + (unsigned int)refSize;
-                DiagHash = DiagHash * 31u + (unsigned int)(ProjContIdx + 1);
-                DiagHash = DiagHash * 31u + (unsigned int)forwardBars;
-                int& DiagSig = sc.GetPersistentInt(30 + i);   // persistents 30-36: last logged signature per slot
-
-                if (sc.IsFullRecalculation || DiagSig != (int)DiagHash)
-                {
-                    DiagSig = (int)DiagHash;
-
-                    SCString StartText("-");
-                    if (ProjContIdx >= 0)
-                    {
-                        SCDateTimeArray DiagRefTimes;
-                        sc.GetChartDateTimeArray(refChartNum, DiagRefTimes);
-                        if (ProjContIdx < DiagRefTimes.GetArraySize())
-                            StartText = sc.DateTimeToString(DiagRefTimes[ProjContIdx], FLAG_DT_COMPLETE_DATETIME);
-                    }
-                    SCString EndText("-");
-                    if (ProjContIdx >= 0 && HTFIsIntraday[i])
-                        EndText = sc.DateTimeToString(ProjEnd, FLAG_DT_COMPLETE_DATETIME);
-
-                    SCString DiagMsg1;
-                    DiagMsg1.Format("MACDP DIAG proj slot %d: full recalc %d, ArraySize %d, NCF %d, ExtElems %d, refSize %d, input9 %d | last bar %s, trading day %s -> HTF idx %d, start %s, nominal end %s | forwardBars %d of max %d, first outside k %d%s",
-                        i, sc.IsFullRecalculation ? 1 : 0, sc.ArraySize, sc.NumberOfForwardColumns, sc.Subgraph[i].ExtendedArrayElementsToGraph, refSize, sc.Input[9].GetYesNo() ? 1 : 0,
-                        sc.DateTimeToString(sc.BaseDateTimeIn[sc.ArraySize - 1], FLAG_DT_COMPLETE_DATETIME).GetChars(),
-                        sc.DateTimeToString(SCDateTime(ProjTradingDay, 0), FLAG_DT_COMPLETE_DATE).GetChars(),
-                        ProjContIdx, StartText.GetChars(), EndText.GetChars(),
-                        forwardBars, ProjMaxCols, ProjFirstOut,
-                        (ProjContIdx >= 0 && ProjFirstOut < 0) ? " CUT: the HTF bar is longer than the forward columns" : "");
-                    sc.AddMessageToLog(DiagMsg1, 0);
-
-                    // Times of some forward columns: the first, the last inside the HTF bar, the first outside, the last one
-                    SCString ColsText;
-                    const int DiagShow[4] = { 0, forwardBars - 1, ProjFirstOut, ProjMaxCols - 1 };
-                    for (int s = 0; s < 4; s++)
-                    {
-                        const int k = DiagShow[s];
-                        if (k < 0 || k >= ProjMaxCols)
-                            continue;
-                        const SCDateTime ColTime = sc.BaseDateTimeIn[sc.ArraySize + k];
-                        ColsText.AppendFormat(" [k%d %s, trading day %s]", k,
-                            sc.DateTimeToString(ColTime, FLAG_DT_COMPLETE_DATETIME).GetChars(),
-                            sc.DateTimeToString(SCDateTime(sc.GetTradingDayDateForChartNumber(sc.ChartNumber, ColTime), 0), FLAG_DT_COMPLETE_DATE).GetChars());
-                    }
-
-                    // What was written (read back): last bar, first forward column, last projected column, the zero after it
-                    const float RbFirst    = sc.Subgraph[i][sc.ArraySize];
-                    const float RbLastProj = (forwardBars > 0) ? sc.Subgraph[i][sc.ArraySize + forwardBars - 1] : 0.0f;
-                    const float RbAfter    = (forwardBars < ProjMaxCols) ? sc.Subgraph[i][sc.ArraySize + forwardBars] : 0.0f;
-
-                    SCString DiagMsg2;
-                    DiagMsg2.Format("MACDP DIAG proj cols slot %d:%s | read back: last bar %.2f, k0 %.2f, last projected %.2f, after %.2f",
-                        i, ColsText.GetChars(), (double)sc.Subgraph[i][sc.ArraySize - 1], (double)RbFirst, (double)RbLastProj, (double)RbAfter);
-                    sc.AddMessageToLog(DiagMsg2, 0);
-                }
-            }
         }
 
-        // Dane gotowe — pokaz linie
+        // Data ready: show the line
+        ClearSlotProblem(sc, i);
         sc.Subgraph[i].DrawStyle = DRAWSTYLE_LINE;
     }
 
-    // --- Warning text when a predictor is missing. Not on a full recalculation: the study was just added then and
-    // is expected to be ready on the next one; the text is removed as soon as every active slot has its predictor. ---
-    if (!anyPredictorMissing)
-        ShowPredictorWarning(sc, false);
+    // --- Warning text when a slot cannot draw its line (NoteSlotProblem holds a problem back for 5 s). Not on a full
+    // recalculation: the reference chart was just opened or reloaded then; the text is removed as soon as no slot has a problem. ---
+    if (WarningText.GetLength() == 0)
+        ShowChartWarning(sc, "");
     else if (!sc.IsFullRecalculation)
-        ShowPredictorWarning(sc, true);
+    {
+        SCString FullWarning;
+        FullWarning.Format("MACDP Multi-TF - the line is not drawn:\n%s", WarningText.GetChars());
+        ShowChartWarning(sc, FullWarning.GetChars());
+    }
 
-    // --- AKTUALIZACJA UI: etykiety i stany przyciskow dla wszystkich 7 slotow ---
+    // --- UI UPDATE: button labels and states for all 7 slots ---
     for (int i = 0; i < 7; i++)
     {
         int btn    = sc.Input[i].GetInt();
         int active = sc.GetPersistentInt(10 + i);
 
-        // ← ZMIANA: wymuszamy GraphicalDisplacement=0 w kodzie, nie tylko w SetDefaults.
-        // Powod: SetDefaults nie nadpisuje zapisanych ustawien istniejacego wskaznika.
-        // Bez tego wymuszenia stare ustawienie (=1) powodowalo podwojne przesuniecie
-        // razem z przesuniciem refIdx-1 w danych -> rozjazd wartosci o 2 bary HTF.
+        // ← ZMIANA: force GraphicalDisplacement=0 in the code, not only in SetDefaults.
+        // Reason: SetDefaults does not overwrite the saved settings of an existing study.
+        // Without this, the old setting (=1) caused a double shift together with the
+        // refIdx-1 shift in the data -> values off by 2 HTF bars.
         sc.Subgraph[i].GraphicalDisplacement = 0;
+
+        // Colour and width are fixed (the user's table at the top of the function): forced here like the displacement
+        sc.Subgraph[i].PrimaryColor = RGB(SGColorRGB[i][0], SGColorRGB[i][1], SGColorRGB[i][2]);
+        sc.Subgraph[i].LineWidth    = SGLineWidth[i];
 
         sc.SetCustomStudyControlBarButtonEnable(btn, active);
         sc.SetCustomStudyControlBarButtonText(btn, HTFBtnLabels[i]);
@@ -795,37 +738,23 @@ SCSFExport scsf_MACDP_RefRange(SCStudyInterfaceRef sc)
     // SetDefaults does not overwrite the saved settings of an existing instance, so the polling is also forced here.
     sc.UpdateAlways = 1;
 
-    // DIAG (temporary): log what this study sees, whenever one of the values changes
-    {
-        int Seen[6] = { Input_UseRange.GetInt(), Input_FromDate.GetInt(), Input_ToDate.GetInt(),
-            sc.LoadChartDataByDateRange, sc.ChartDataStartDate, sc.ChartDataEndDate };
-        int& DiagInit = sc.GetPersistentInt(7);
-        bool DiagChanged = (DiagInit == 0);
-        for (int k = 0; k < 6; k++)
-        {
-            if (sc.GetPersistentInt(1 + k) != Seen[k])
-            {
-                DiagChanged = true;
-                sc.GetPersistentInt(1 + k) = Seen[k];
-            }
-        }
-        DiagInit = 1;
-
-        if (DiagChanged)
-        {
-            SCString DiagMsg;
-            DiagMsg.Format("MACDP RefRange DIAG chart %d: call, inputs use %d from %d to %d, chart mode %d from %d to %d, full recalc %d, bars %d",
-                sc.ChartNumber, Seen[0], Seen[1], Seen[2], Seen[3], Seen[4], Seen[5], sc.IsFullRecalculation, sc.ArraySize);
-            sc.AddMessageToLog(DiagMsg, 0);
-        }
-    }
-
     if (Input_UseRange.GetInt() == 0)
         return;
 
     int WantedFrom = Input_FromDate.GetInt();
     int WantedTo   = Input_ToDate.GetInt();
     int& Reasserts = sc.GetPersistentInt(0);
+
+    // New dates from the manager (a date moved, a replay day) start the attempts again: after 3 failed attempts in a row
+    // the helper used to stay idle for good, because the counter was reset only when a range was already in effect.
+    int& LastWantedFrom = sc.GetPersistentInt(10);
+    int& LastWantedTo   = sc.GetPersistentInt(11);
+    if (WantedFrom != LastWantedFrom || WantedTo != LastWantedTo)
+    {
+        LastWantedFrom = WantedFrom;
+        LastWantedTo   = WantedTo;
+        Reasserts = 0;
+    }
 
     bool InEffect = (sc.LoadChartDataByDateRange == 1 && sc.ChartDataStartDate == WantedFrom && sc.ChartDataEndDate == WantedTo);
 
