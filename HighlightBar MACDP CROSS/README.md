@@ -2,7 +2,7 @@
 
 Two small ACSIL studies that colour a bar on the main price panel when its Low (or High) goes through the DiNapoli MACD Predictor line after the bars before it stayed on the other side of the line. They do not recompute the predictor: they read the line from the [MACDPredictor](../MACDPredictor/) study that is already on the same chart. Each study is its own source file and builds to its own DLL.
 
-Status: work in progress. Stop Grabber UP was built and tried on a chart by its author; Stop Grabber DOWN has not been tested yet. No version has been tagged.
+Status: both studies were built and tried on a chart by their author (V1).
 
 ## Studies
 
@@ -19,7 +19,7 @@ Which line belongs to which bar: MACDPredictor draws its line shifted forward by
 
 The studies find MACDPredictor on the same chart by its name, `DiNapoli MACD Predictor`. If that fails, pick it in the input `MACDP (manual)` (study and subgraph). Put these studies below MACDPredictor in the study list so that they are calculated after it.
 
-When MACDPredictor is switched off with its own button, its history is no longer updated, so the studies colour nothing and show a red text on the chart (`Turn on MACDPredictor`). When MACDPredictor is not found at all, they show another red text after about 3 seconds. The two texts sit at different heights, so both can be read when both studies are on the chart.
+When MACDPredictor is switched off with its own button, its history is no longer updated, so the studies colour nothing and show a red text on the chart (`Turn on MACDPredictor`). When MACDPredictor is not found at all, they show another red text at once, also when no data is streaming. The two texts sit at different heights, so both can be read when both studies are on the chart.
 
 ## Control Bar buttons
 
@@ -31,4 +31,6 @@ Copy the `.cpp` files into your Sierra Chart `ACS_Source` folder and build the 6
 
 ## Versions
 
-No version has been tagged yet.
+Versions are git tags: `highlightbar_upstopgrabber-v1`, `highlightbar_downstopgrabber-v1`.
+
+- **V1**: Stop Grabber UP (green) and Stop Grabber DOWN (red): a bar is coloured when its Low (High) goes through the DiNapoli MACD Predictor line after the two nearest earlier bars that did not close exactly on the line stayed on the other side of it. Each study has its own Control Bar show/hide button, finds MACDPredictor by name with a manual input as a fallback, and shows a red text on the chart when MACDPredictor is switched off or missing.

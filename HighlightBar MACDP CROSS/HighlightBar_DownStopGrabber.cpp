@@ -164,7 +164,7 @@ SCSFExport scsf_DownStopGrabber(SCStudyInterfaceRef sc)
 
 	// --- MACDPREDICTOR LOOKUP (once per pass) ---
 	// Persistent 13 = study ID, 14 = subgraph index, 15 = status (0 not found, 1 switched off, 2 ready),
-	// 17 = status of the previous pass + 1 (0 = first pass), SCDateTime 1 = since when the study is not found.
+	// 17 = status of the previous pass + 1 (0 = first pass).
 	int& PredID = sc.GetPersistentInt(13);
 	int& PredSub = sc.GetPersistentInt(14);
 	int& PredStatus = sc.GetPersistentInt(15);
@@ -194,10 +194,9 @@ SCSFExport scsf_DownStopGrabber(SCStudyInterfaceRef sc)
 		LastStatusPlus1 = PredStatus + 1;
 	}
 
-	// --- ON-CHART TEXT (last bar, every pass; a loading chart gets 3 s before "not found" is shown) ---
+	// --- ON-CHART TEXT (last bar, every pass; shown at once, also when there is no data stream) ---
 	if (sc.Index == sc.ArraySize - 1)
 	{
-		SCDateTime& MissingSince = sc.GetPersistentSCDateTime(1);
 		int WarnCode = 0;
 
 		if (PredStatus == 1)
@@ -206,14 +205,8 @@ SCSFExport scsf_DownStopGrabber(SCStudyInterfaceRef sc)
 		}
 		else if (PredStatus == 0)
 		{
-			if (MissingSince.GetAsDouble() == 0.0)
-				MissingSince = sc.CurrentSystemDateTime;
-			if ((sc.CurrentSystemDateTime.GetAsDouble() - MissingSince.GetAsDouble()) * 86400.0 >= 3.0)
-				WarnCode = 2;
+			WarnCode = 2;
 		}
-
-		if (PredStatus != 0)
-			MissingSince.Clear();
 
 		ShowWarning(sc, WarnCode);
 	}
