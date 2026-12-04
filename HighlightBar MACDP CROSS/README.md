@@ -8,8 +8,8 @@ Status: all four studies were built and tried on a chart by their author (V1 of 
 
 | File | Bar is coloured when | Colour | Button | Caption |
 |---|---|---|---|---|
-| `HighlightBar_UpStopGrabber.cpp` | `Low` is below the line, and the two nearest earlier bars that did not close exactly on the line both closed above it | green | 70 | `SG UP` |
-| `HighlightBar_DownStopGrabber.cpp` | `High` is above the line, and the two nearest earlier bars that did not close exactly on the line both closed below it | red | 71 | `SG DOWN` |
+| `HighlightBar_StopGrabberUp.cpp` | `Low` is below the line, and the two nearest earlier bars that did not close exactly on the line both closed above it | green | 70 | `SG UP` |
+| `HighlightBar_StopGrabberDown.cpp` | `High` is above the line, and the two nearest earlier bars that did not close exactly on the line both closed below it | red | 71 | `SG DOWN` |
 
 The two studies are mirror images of each other. The comparison with the line is strict (`<` and `>`). The Open of the bar is not tested: a bar that opens on the far side of the line already has its Low (or High) through it, and a bar that opens on the near side has to reach the line with its Low (or High).
 
