@@ -151,7 +151,7 @@ SCSFExport scsf_DownStopGrabber(SCStudyInterfaceRef sc)
 		LastHideStudy = sc.HideStudy;
 
 		sc.SetCustomStudyControlBarButtonEnable(Btn, MasterState);
-		sc.SetCustomStudyControlBarButtonText(Btn, "DN SG");
+		sc.SetCustomStudyControlBarButtonText(Btn, "SG DOWN ");
 
 		// This study is hidden: no text about MACDPredictor
 		if (sc.HideStudy)
