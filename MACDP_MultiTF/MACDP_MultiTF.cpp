@@ -674,7 +674,9 @@ SCSFExport scsf_MACDP_MultiTF2(SCStudyInterfaceRef sc)
                     n_ACSIL::s_AddStudy AddPred;
                     AddPred.ChartNumber = refChartNum;
                     AddPred.StudyID = 0;
-                    AddPred.CustomStudyFileAndFunctionName = "MACDPredictor.scsf_DiNapoliMACDP";
+                    // Built at run time from two pieces: a literal containing "scsf_" would sit in this DLL as plain text and the
+                    // Add Study list would show it as a study of this DLL (error 127). The name is "MACDPredictor.scsf_DiNapoliMACDP".
+                    AddPred.CustomStudyFileAndFunctionName.Format("%s%s", "MACDPredictor.scs", "f_DiNapoliMACDP");
                     sc.AddStudyToChart(AddPred);   // the return value is a success flag, not the ID
                     predAddTries++;
                     predAddedOnChart = refChartNum;
